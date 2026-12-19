@@ -226,6 +226,11 @@ async def reindexar_general(datos: dict) -> None:
     if reserva.get("nota"):
         await _chunk(f"General — Reserva directa: {reserva['nota']} ({reserva.get('url', '')})", "info", None)
 
+    guias_localbird = [g for g in (general.get("localbirdGuias") or []) if g.get("url")]
+    if guias_localbird:
+        lista_guias = "; ".join(f"{g.get('nombre', '')}: {g['url']}" for g in guias_localbird)
+        await _chunk(f"General — Guías de Localbird (recomendaciones locales) por zona: {lista_guias}", "info", None)
+
     for msg in general.get("mensajesFrecuentes", []):
         await _chunk(f"General — Mensaje frecuente '{msg.get('title', '')}': {msg.get('body', '')}", "mensajes", None)
 
