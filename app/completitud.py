@@ -44,13 +44,6 @@ def evaluar_propiedad(prop: dict) -> list[str]:
     if not tiene_reglas:
         avisos.append("Faltan las reglas de la casa.")
 
-    tiene_bienvenida = any(
-        "welcome" in str(m.get("title", "")).lower() or "bienvenid" in str(m.get("title", "")).lower()
-        for m in prop.get("messages") or []
-    )
-    if not tiene_bienvenida:
-        avisos.append("Falta un mensaje de bienvenida.")
-
     unidades = prop.get("units") or []
     if not unidades:
         avisos.append("No tiene ninguna unidad cargada.")
@@ -60,6 +53,13 @@ def evaluar_propiedad(prop: dict) -> list[str]:
     for u in unidades:
         nombre_u = u.get("name") or u.get("id") or "unidad sin nombre"
         extra = u.get("extra") or []
+
+        checkin_u = u.get("checkin") or []
+        if isinstance(checkin_u, dict):
+            checkin_u = [checkin_u]
+        tiene_ingreso = any("datos de ingreso" in str(m.get("title", "")).lower() for m in checkin_u)
+        if not tiene_ingreso:
+            avisos.append(f"{nombre_u}: falta el mensaje de datos de ingreso.")
 
         tiene_wifi = any(
             isinstance(p, list) and len(p) >= 2 and "wifi" in str(p[0]).lower() and _util(p[1])
