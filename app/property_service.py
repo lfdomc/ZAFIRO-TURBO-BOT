@@ -153,6 +153,12 @@ async def guardar_y_reindexar_property(prop: dict) -> None:
         if listing.get("description"):
             await _chunk(f"{nombre} — {nombre_unidad}: {listing['description']}", "info", pid, uid)
 
+        enlaces_u = unidad.get("enlaces") or {}
+        etiquetas_enlaces = (("googleMaps", "Google Maps"), ("waze", "Waze"), ("localbird", "Localbird (recomendaciones locales)"))
+        lineas_enlaces = [f"{etq}: {enlaces_u[k]}" for k, etq in etiquetas_enlaces if enlaces_u.get(k)]
+        if lineas_enlaces:
+            await _chunk(f"{nombre} — {nombre_unidad} — Enlaces de ubicación y guía: {'; '.join(lineas_enlaces)}", "info", pid, uid)
+
         if unidad.get("destacadosMarketing"):
             # Texto de venta de la unidad (vista, ambiente, por qué elegirla),
             # separado de la descripción operativa — Sofía lo usa para las
