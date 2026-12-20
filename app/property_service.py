@@ -130,6 +130,16 @@ async def guardar_y_reindexar_property(prop: dict) -> None:
             etiqueta = etiquetas_campos.get(clave, clave)
             await _chunk(f"{nombre} — {etiqueta}: {valor}", "info", pid)
 
+    if prop.get("mercadeo"):
+        # Mensaje de mercadeo a nivel propiedad (genérico, sirve para todas
+        # sus unidades) para consultas antes de reservar. Cuando el mensaje
+        # trae la palabra "mercadeo", main.py lo envía tal cual sin pasar
+        # por Gemini; este fragmento solo lo deja disponible como contexto.
+        await _chunk(
+            f"{nombre} — Mensaje de mercadeo para quien consulta antes de reservar: {prop['mercadeo']}",
+            "marketing", pid,
+        )
+
     for unidad in prop.get("units", []):
         uid = unidad.get("id")
         nombre_unidad = f"{unidad.get('name', '')} ({unidad.get('num', '')})".strip()
