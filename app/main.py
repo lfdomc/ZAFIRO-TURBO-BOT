@@ -813,18 +813,6 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
     # respuesta cacheada ni el historial de una casa distinta.
     property_id_mencionada, unit_id_mencionado, propiedades_ambiguas = await _detectar_property_y_unidad(texto_usuario)
 
-    # --- Mensaje de mercadeo: si el admin escribe la palabra "mercadeo" y se
-    # identificó la propiedad, se envía el texto guardado en el campo
-    # `mercadeo` de esa propiedad TAL CUAL (sin Gemini, para que no cambie
-    # ni una palabra). Si la propiedad no tiene ese campo, sigue el flujo
-    # normal.
-    if property_id_mencionada and "mercadeo" in _normalizar(texto_usuario).split():
-        datos_merc = await supabase_client.obtener_property(property_id_mencionada)
-        texto_merc = ((datos_merc or {}).get("mercadeo") or "").strip()
-        if texto_merc:
-            await telegram_client.enviar_mensaje(chat_id, texto_merc)
-            return {"ok": True}
-
     # --- Caché de FAQ: pregunta idéntica repetida (de la MISMA propiedad) no vuelve a gastar embedding + Gemini ---
     clave_cache = f"{property_id_mencionada or 'general'}::{unit_id_mencionado or 'sinunidad'}::{_normalizar_para_cache(texto_usuario)}"
     respuesta_cacheada = state.cache_faq_get(clave_cache)
@@ -910,6 +898,25 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
             "consulta (usalos como guía de estilo, no los copies literal si no aplican tal cual):\n"
             f"{bloque_ejemplos}"
         )
+
+    # --- Mensaje de mercadeo: si la pregunta trae la palabra "mercadeo" (al
+    # inicio, al final o en medio) y se identificó la propiedad, Sofía
+    # responde la pregunta normalmente y DESPUÉS agrega el texto del campo
+    # `mercadeo` de esa propiedad como extra de venta.
+    if property_id_mencionada and "mercadeo" in _normalizar(texto_usuario).split():
+        datos_merc = await supabase_client.obtener_property(property_id_mencionada)
+        texto_merc = ((datos_merc or {}).get("mercadeo") or "").strip()
+        if texto_merc:
+            system_prompt += (
+                "\n\nINSTRUCCIÓN ESPECIAL (el mensaje trae la palabra 'mercadeo'): primero respondé la "
+                "pregunta del mensaje normalmente, con las reglas de siempre y solo con datos del contexto "
+                "(no tomes la palabra 'mercadeo' como parte de la pregunta). Después, separado por una "
+                "línea en blanco, agregá un extra de mercadeo para el huésped basado en este texto de la "
+                "propiedad, usando sus mismas ideas y palabras: no inventes datos, no agregues cantidad de "
+                "habitaciones ni capacidades, y omití las frases que repitan lo que ya dijiste en la "
+                "respuesta. Si ya saludaste arriba, no repitas el saludo. Cerrá con la firma que trae el "
+                "texto, una sola vez.\n\nTexto de mercadeo de la propiedad:\n" + texto_merc
+            )
 
     contents = historial + [{"role": "user", "parts": [{"text": texto_usuario}]}]
 

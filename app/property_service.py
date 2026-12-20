@@ -133,8 +133,8 @@ async def guardar_y_reindexar_property(prop: dict) -> None:
     if prop.get("mercadeo"):
         # Mensaje de mercadeo a nivel propiedad (genérico, sirve para todas
         # sus unidades) para consultas antes de reservar. Cuando el mensaje
-        # trae la palabra "mercadeo", main.py lo envía tal cual sin pasar
-        # por Gemini; este fragmento solo lo deja disponible como contexto.
+        # trae la palabra "mercadeo", main.py le pide a Gemini agregarlo como
+        # extra después de responder; este fragmento lo deja como contexto.
         await _chunk(
             f"{nombre} — Mensaje de mercadeo para quien consulta antes de reservar: {prop['mercadeo']}",
             "marketing", pid,
