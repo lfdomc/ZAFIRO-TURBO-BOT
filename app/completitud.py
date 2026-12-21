@@ -92,7 +92,8 @@ def evaluar_propiedad(prop: dict) -> list[str]:
 
         # Guía de huéspedes (auditoria.zafiropm.com): el link va en la unidad,
         # o en la propiedad cuando es una sola casa.
-        if not (_util((u.get("guiaDigital") or {}).get("url")) or _util((prop.get("guiaDigital") or {}).get("url"))):
+        # San José, por ahora, no tiene Guía Huésped Zafiro.
+        if prop.get("group") != "sanjose" and not (_util((u.get("guiaDigital") or {}).get("url")) or _util((prop.get("guiaDigital") or {}).get("url"))):
             avisos.append(f"{nombre_u}: falta la guía de huéspedes (auditoria.zafiropm.com).")
 
         if not (_util(listing.get("beds")) or _util(listing.get("bedrooms"))):
