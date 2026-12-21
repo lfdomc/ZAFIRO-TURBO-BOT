@@ -89,6 +89,11 @@ def evaluar_propiedad(prop: dict) -> list[str]:
         if not _url_zafiro.strip() or "airbnb." in _url_zafiro.lower():
             avisos.append(f"{nombre_u}: falta el link de la ficha en Zafiro PM.")
 
+        # Guía de huéspedes (auditoria.zafiropm.com): el link va en la unidad,
+        # o en la propiedad cuando es una sola casa.
+        if not (_util((u.get("guiaDigital") or {}).get("url")) or _util((prop.get("guiaDigital") or {}).get("url"))):
+            avisos.append(f"{nombre_u}: falta la guía de huéspedes (auditoria.zafiropm.com).")
+
         if not (_util(listing.get("beds")) or _util(listing.get("bedrooms"))):
             avisos.append(f"{nombre_u}: falta la cantidad de camas/habitaciones.")
 
