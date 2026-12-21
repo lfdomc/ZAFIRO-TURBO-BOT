@@ -75,8 +75,19 @@ def _presentacion(html: str) -> dict:
     return hallado
 
 
+def _titulo_anuncio(pdp: dict, html: str) -> str | None:
+    t = pdp.get("title")
+    if isinstance(t, str) and _limpio(t):
+        return _limpio(t)
+    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S)
+    if m:
+        return _limpio(m.group(1)).split(" - ")[0].strip() or None
+    return None
+
+
 def extraer_politicas(html: str) -> dict:
-    """{'reglas_estandar': [str], 'reglas_anfitrion': [str], 'seguridad': [str], 'como_llegar': str|None}"""
+    """{'reglas_estandar': [str], 'reglas_anfitrion': [str], 'seguridad': [str],
+    'como_llegar': str|None, 'titulo': str|None}"""
     pdp = _presentacion(html)
 
     estandar: list[str] = []
@@ -103,7 +114,8 @@ def extraer_politicas(html: str) -> dict:
         if d.get("id") == "transit":
             como_llegar = _texto_item(d.get("content")) or None
 
-    return {"reglas_estandar": estandar, "reglas_anfitrion": anfitrion, "seguridad": seguridad, "como_llegar": como_llegar}
+    return {"reglas_estandar": estandar, "reglas_anfitrion": anfitrion, "seguridad": seguridad, "como_llegar": como_llegar,
+            "titulo": _titulo_anuncio(pdp, html)}
 
 
 _CATEGORIAS = {
@@ -151,6 +163,32 @@ def faltantes(prop: dict) -> dict:
     return {"reglas": sin_reglas, "como_llegar": sin_llegar}
 
 
+def _sin_titulo(unidad: dict) -> bool:
+    l = unidad.get("listing") or {}
+    return not (_util(l.get("title")) or _util(l.get("airbnbTitle")))
+
+
+def _id_unidad(unidad: dict) -> str | None:
+    m = re.search(r"/rooms/(\d+)", str((unidad.get("listing") or {}).get("airbnbUrl") or ""))
+    return m.group(1) if m else None
+
+
+def aplicar_titulos(prop: dict, por_anuncio: dict[str, dict]) -> tuple[dict, list[str]]:
+    """Pone listing.airbnbTitle en las unidades que no tienen título y cuyo
+    anuncio ya se leyó (por_anuncio: {room_id: politicas})."""
+    nueva = copy.deepcopy(prop)
+    nombres = []
+    for u in nueva.get("units") or []:
+        rid = _id_unidad(u)
+        titulo = (por_anuncio.get(rid) or {}).get("titulo") if rid else None
+        if titulo and _sin_titulo(u):
+            listing = dict(u.get("listing") or {})
+            listing["airbnbTitle"] = titulo
+            u["listing"] = listing
+            nombres.append(u.get("name") or u.get("id") or rid)
+    return nueva, nombres
+
+
 def aplicar_vacios(prop: dict, pol: dict) -> tuple[dict, list[str]]:
     """Copia de `prop` con lo que Airbnb aporta SOLO en los campos vacíos.
     Devuelve (copia, [campos aplicados])."""
@@ -178,10 +216,14 @@ def aplicar_vacios(prop: dict, pol: dict) -> tuple[dict, list[str]]:
 def _ids_anuncio(prop: dict) -> list[str]:
     ids = []
     for u in prop.get("units") or []:
-        m = re.search(r"/rooms/(\d+)", str((u.get("listing") or {}).get("airbnbUrl") or ""))
-        if m and m.group(1) not in ids:
-            ids.append(m.group(1))
+        rid = _id_unidad(u)
+        if rid and rid not in ids:
+            ids.append(rid)
     return ids
+
+
+def _ids_sin_titulo(prop: dict) -> list[str]:
+    return [rid for u in (prop.get("units") or []) if _sin_titulo(u) and (rid := _id_unidad(u))]
 
 
 async def completar_vacios(aplicar: bool) -> dict:
@@ -194,27 +236,45 @@ async def completar_vacios(aplicar: bool) -> dict:
             pid = prop.get("id") or f.get("id")
             nombre = prop.get("name") or f.get("nombre") or pid
             falta = faltantes(prop)
-            if not any(falta.values()):
+            titulos_pendientes = _ids_sin_titulo(prop)
+            if not any(falta.values()) and not titulos_pendientes:
                 continue
-            fila = {"id": pid, "nombre": nombre, "faltan": [k for k, v in falta.items() if v], "agregaria": [], "error": None}
+            fila = {"id": pid, "nombre": nombre, "faltan": [k for k, v in falta.items() if v] + (["titulos"] if titulos_pendientes else []),
+                    "agregaria": [], "error": None}
             ids = _ids_anuncio(prop)
             if not ids:
                 fila["error"] = "Ninguna unidad tiene link de Airbnb."
                 informe.append(fila)
                 continue
-            pol = None
-            for rid in ids:
+            leidos: dict[str, dict] = {}
+            # Propiedad: el primer anuncio que se lea sirve para reglas/cómo llegar.
+            # Títulos: hace falta leer el anuncio de cada unidad sin título.
+            necesarios = list(titulos_pendientes)
+            if any(falta.values()) and not leidos:
+                necesarios = ids[:1] + [r for r in necesarios if r not in ids[:1]]
+            for rid in necesarios:
                 try:
-                    pol = extraer_politicas(await _leer(cliente, f"https://www.airbnb.co.cr/rooms/{rid}"))
-                    break
-                except Exception as e:  # sigue con el próximo anuncio de la propiedad
+                    leidos[rid] = extraer_politicas(await _leer(cliente, f"https://www.airbnb.co.cr/rooms/{rid}"))
+                except Exception as e:
                     fila["error"] = f"{rid}: {e}"
                 await asyncio.sleep(0.4)
-            if pol is None:
+            if any(falta.values()) and not any(r in leidos for r in ids[:1]):
+                for rid in ids[1:]:  # el primero falló: probar con otro anuncio de la propiedad
+                    try:
+                        leidos[rid] = extraer_politicas(await _leer(cliente, f"https://www.airbnb.co.cr/rooms/{rid}"))
+                        break
+                    except Exception as e:
+                        fila["error"] = f"{rid}: {e}"
+                    await asyncio.sleep(0.4)
+            if not leidos:
                 informe.append(fila)
                 continue
             fila["error"] = None
-            nueva, aplicados = aplicar_vacios(prop, pol)
+            nueva, aplicados = aplicar_vacios(prop, next(iter(leidos.values())) if any(falta.values()) else {})
+            nueva, con_titulo = aplicar_titulos(nueva, leidos)
+            if con_titulo:
+                aplicados.append("titulos")
+                fila["titulos"] = con_titulo
             fila["agregaria"] = aplicados
             if aplicar and aplicados:
                 try:

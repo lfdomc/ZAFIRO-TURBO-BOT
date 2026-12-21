@@ -14,6 +14,7 @@ def _desc(t):
 
 
 PDP = {
+    "title": "Vista al mar en Mar a Mar Caletas",
     "rules": {"groupItems": [
         {"title": "Reglas de la casa estándar", "items": [
             {"title": "Hasta 6 huéspedes", "id": "HOUSE_RULES_PERSON_CAPACITY"},
@@ -103,9 +104,52 @@ async def _completar(monkeypatch):
 
     r = await av.completar_vacios(False)
     assert [x["id"] for x in r["propiedades"]] == ["a", "c"]  # b está completa: ni se consulta
-    assert r["propiedades"][0]["agregaria"] == ["reglas", "como_llegar"]
+    assert r["propiedades"][0]["agregaria"] == ["reglas", "como_llegar", "titulos"]
     assert "link de Airbnb" in r["propiedades"][1]["error"]
     assert guardadas == []
 
     r = await av.completar_vacios(True)
     assert guardadas == ["a"] and r["guardadas"] == 1
+
+
+def test_titulo_y_aplicar_titulos():
+    pol = av.extraer_politicas(_html(PDP))
+    assert pol["titulo"] == "Vista al mar en Mar a Mar Caletas"
+    prop = {"units": [
+        {"id": "u1", "name": "Qbo 1422", "listing": {"airbnbUrl": "https://www.airbnb.co.cr/rooms/111111"}},
+        {"id": "u2", "name": "Con titulo", "listing": {"airbnbUrl": "https://www.airbnb.co.cr/rooms/222222", "airbnbTitle": "Ya estaba"}},
+        {"id": "u3", "name": "Sin link", "listing": {}},
+    ]}
+    nueva, nombres = av.aplicar_titulos(prop, {"111111": pol, "222222": pol})
+    assert nombres == ["Qbo 1422"]
+    assert nueva["units"][0]["listing"]["airbnbTitle"] == "Vista al mar en Mar a Mar Caletas"
+    assert nueva["units"][1]["listing"]["airbnbTitle"] == "Ya estaba"
+    assert "airbnbTitle" not in prop["units"][0]["listing"]  # no muta
+    assert av._ids_sin_titulo(prop) == ["111111"]
+
+
+def test_titulo_desde_etiqueta_title_si_falta_en_pdp():
+    pdp = dict(PDP); pdp.pop("title")
+    html = _html(pdp).replace("<html>", "<html><title>Casa X · 2 hab. - Apartamentos en Costa Rica - Airbnb</title>")
+    assert av.extraer_politicas(html)["titulo"] == "Casa X · 2 hab."
+
+
+def test_completar_solo_titulos_cuando_lo_demas_esta_completo(monkeypatch):
+    llamadas = []
+    filas = [{"id": "a", "datos": {"id": "a", "name": "A", "rules": ["x"], "requisitosCheckIn": {"detalle": "y"},
+              "units": [{"id": "u1", "name": "U1", "listing": {"airbnbUrl": "https://www.airbnb.co.cr/rooms/111111"}},
+                        {"id": "u2", "name": "U2", "listing": {"airbnbUrl": "https://www.airbnb.co.cr/rooms/222222"}}]}}]
+    async def listar(): return filas
+    async def leer(c, url): llamadas.append(url); return _html(PDP)
+    guardadas = []
+    async def guardar(p): guardadas.append(p)
+    async def sin_espera(_): return None
+    monkeypatch.setattr(av.supabase_client, "listar_propiedades_con_datos", listar)
+    monkeypatch.setattr(av, "_leer", leer)
+    monkeypatch.setattr(av.property_service, "guardar_y_reindexar_property", guardar)
+    monkeypatch.setattr(av.asyncio, "sleep", sin_espera)
+    r = asyncio.run(av.completar_vacios(True))
+    assert len(llamadas) == 2 and r["propiedades"][0]["agregaria"] == ["titulos"]
+    g = guardadas[0]
+    assert g["rules"] == ["x"] and "publicInfo" not in g
+    assert all(u["listing"]["airbnbTitle"] for u in g["units"])
