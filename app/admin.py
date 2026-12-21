@@ -6,7 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import Response
 
 from app.config import settings
-from app import supabase_client, property_service, state, fuente_externa, completitud, email_client, graficos_informe, cercanias
+from app import supabase_client, property_service, state, fuente_externa, completitud, email_client, graficos_informe, cercanias, airbnb_vacios
 
 logger = logging.getLogger("admin")
 router = APIRouter()
@@ -845,6 +845,23 @@ async def estado_lugares(x_admin_key: str | None = Header(default=None)):
     _verificar_admin_key(x_admin_key)
     cat = await cercanias.obtener_catalogo_guardado()
     return {**cercanias.ESTADO, "lugares": len(cat.get("lugares") or []), "pines": len(cat.get("pines") or {}), "fecha": cat.get("fecha")}
+
+
+@router.post("/admin/airbnb/completar-vacios")
+async def completar_vacios_airbnb(payload: dict | None = None, x_admin_key: str | None = Header(default=None)):
+    """Lee los anuncios de Airbnb y completa SOLO los campos vacíos de la app
+    (reglas de la casa, seguridad, cómo llegar). Con {"aplicar": false} (por
+    defecto) solo informa qué agregaría; con {"aplicar": true} guarda."""
+    _verificar_admin_key(x_admin_key)
+    aplicar = bool((payload or {}).get("aplicar"))
+    try:
+        resultado = await airbnb_vacios.completar_vacios(aplicar)
+    except Exception as e:
+        logger.error(f"Error completando vacíos desde Airbnb: {e}")
+        raise HTTPException(status_code=500, detail=f"No se pudo completar desde Airbnb: {e}")
+    if aplicar and resultado["guardadas"]:
+        await _disparar_redeploy_sitio()
+    return resultado
 
 
 # ------------------------------------------------------------
