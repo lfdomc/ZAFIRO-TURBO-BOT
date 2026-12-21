@@ -94,7 +94,7 @@ def _lineas_guia(html: str) -> list[str]:
 
 
 def _hora_24(texto: str | None) -> int | None:
-    m = re.search(r"(\d{1,2})(?::\d\d)?\s*(a\.?\s?m|p\.?\s?m)", (texto or "").lower())
+    m = re.search(r"(\d{1,2})(?:\s*:\s*\d\d)?\s*(a\.?\s?m|p\.?\s?m)", (texto or "").lower())
     if not m:
         return None
     h = int(m.group(1))
