@@ -96,7 +96,7 @@ async def _completar(monkeypatch):
     async def listar(): return filas
     async def leer(cliente, url): return pol_html
     guardadas = []
-    async def guardar(prop): guardadas.append(prop["id"])
+    async def guardar(prop, origen="admin"): guardadas.append(prop["id"])
     monkeypatch.setattr(av.supabase_client, "listar_propiedades_con_datos", listar)
     monkeypatch.setattr(av, "_leer", leer)
     monkeypatch.setattr(av.property_service, "guardar_y_reindexar_property", guardar)
@@ -148,7 +148,7 @@ def test_completar_solo_titulos_cuando_lo_demas_esta_completo(monkeypatch):
     async def listar(): return filas
     async def leer(c, url): llamadas.append(url); return _html(PDP)
     guardadas = []
-    async def guardar(p): guardadas.append(p)
+    async def guardar(p, origen="admin"): guardadas.append(p)
     async def sin_espera(_): return None
     monkeypatch.setattr(av.supabase_client, "listar_propiedades_con_datos", listar)
     monkeypatch.setattr(av, "_leer", leer)
@@ -159,3 +159,20 @@ def test_completar_solo_titulos_cuando_lo_demas_esta_completo(monkeypatch):
     g = guardadas[0]
     assert g["rules"] == ["x"] and "publicInfo" not in g
     assert all(u["listing"]["airbnbTitle"] for u in g["units"])
+
+
+def test_guardar_property_deja_una_version(monkeypatch):
+    from app import property_service as ps
+    llamadas = []
+    async def upsert(*a, **k): return True
+    async def version(pid, datos, origen="admin"): llamadas.append((pid, origen)); return True
+    async def nada(*a, **k): return None
+    monkeypatch.setattr(ps.supabase_client, "upsert_property", upsert)
+    monkeypatch.setattr(ps.supabase_client, "guardar_version_property", version)
+    monkeypatch.setattr(ps.supabase_client, "borrar_chunks_de_property", nada)
+    monkeypatch.setattr(ps, "_chunk", nada)
+    try:
+        asyncio.run(ps.guardar_y_reindexar_property({"id": "p1", "name": "P1"}, origen="airbnb"))
+    except Exception:
+        pass  # lo que sigue al respaldo (reindexado) no se prueba acá
+    assert llamadas == [("p1", "airbnb")]

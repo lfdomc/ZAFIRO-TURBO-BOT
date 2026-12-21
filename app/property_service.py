@@ -43,7 +43,7 @@ async def _chunk(contenido: str, categoria: str, property_id: str | None,
         logger.warning(f"Falló insertando chunk [{categoria}]: {contenido[:60]}...")
 
 
-async def guardar_y_reindexar_property(prop: dict) -> None:
+async def guardar_y_reindexar_property(prop: dict, origen: str = "admin") -> None:
     """Upsert de la propiedad completa + regeneración de todos sus
     fragmentos indexados. Se usa tanto desde el panel Admin (una
     propiedad a la vez) como desde el script de carga masiva."""
@@ -55,6 +55,9 @@ async def guardar_y_reindexar_property(prop: dict) -> None:
     )
     if not ok:
         raise RuntimeError(f"No se pudo guardar la propiedad {pid} en Supabase.")
+
+    # Respaldo versionado de cada guardado (best-effort, nunca tumba el guardado).
+    await supabase_client.guardar_version_property(pid, prop, origen)
 
     await supabase_client.borrar_chunks_de_property(pid)
 

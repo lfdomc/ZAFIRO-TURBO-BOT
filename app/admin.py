@@ -278,7 +278,7 @@ async def _correr_importacion(datos: dict):
         await property_service.reindexar_general(datos)
         state.avanzar_importacion("Información general")
         for prop in datos.get("properties", []):
-            await property_service.guardar_y_reindexar_property(prop)
+            await property_service.guardar_y_reindexar_property(prop, origen="importar")
             state.avanzar_importacion(prop.get("name", prop.get("id", "")))
         state.finalizar_importacion(error=None)
         await _disparar_redeploy_sitio()
@@ -944,7 +944,7 @@ async def aplicar_cambios_guia(property_id: str, payload: dict, x_admin_key: str
     prop_actualizada = fuente_externa.aplicar_cambios(prop_actual, campos)
 
     try:
-        await property_service.guardar_y_reindexar_property(prop_actualizada)
+        await property_service.guardar_y_reindexar_property(prop_actualizada, origen="guia")
     except Exception as e:
         logger.error(f"Error guardando cambios aplicados de la guía en {property_id}: {e}")
         raise HTTPException(status_code=500, detail=f"No se pudo guardar: {e}")

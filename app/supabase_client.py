@@ -87,6 +87,25 @@ async def upsert_property(property_id: str, nombre: str, grupo: str | None, zona
         return False
 
 
+async def guardar_version_property(property_id: str, datos: dict, origen: str = "admin") -> bool:
+    """Foto de la propiedad tal como quedó al guardar (tabla propiedades_versiones).
+    Es un respaldo: si falla (p. ej. la tabla todavía no existe) solo se loguea y
+    el guardado de la propiedad sigue valiendo igual."""
+    url = f"{_base_url()}/rest/v1/propiedades_versiones"
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                url, json={"property_id": property_id, "datos": datos, "origen": origen},
+                headers={**_headers(), "Prefer": "return=minimal"},
+            )
+        if resp.status_code in (200, 201, 204):
+            return True
+        logger.warning(f"No se guardó la versión de {property_id}: HTTP {resp.status_code}: {resp.text[:200]}")
+    except Exception as e:
+        logger.warning(f"No se guardó la versión de {property_id}: {e}")
+    return False
+
+
 async def obtener_configuracion_general(clave: str, default=None):
     url = f"{_base_url()}/rest/v1/configuracion_general?clave=eq.{clave}&select=valor"
     async with httpx.AsyncClient(timeout=15.0) as client:

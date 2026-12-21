@@ -285,7 +285,7 @@ async def completar_vacios(aplicar: bool) -> dict:
             fila["agregaria"] = aplicados
             if aplicar and aplicados:
                 try:
-                    await property_service.guardar_y_reindexar_property(nueva)
+                    await property_service.guardar_y_reindexar_property(nueva, origen="airbnb")
                     guardadas += 1
                     fila["guardado"] = True
                 except Exception as e:
