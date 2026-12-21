@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones
+from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones, revision_externa
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("airbnb_admin_bot")
@@ -25,6 +25,7 @@ app.add_middleware(
 app.include_router(admin.router)
 app.include_router(public.router)
 app.include_router(correcciones.router)
+app.include_router(revision_externa.router)
 
 
 @app.on_event("startup")
