@@ -311,7 +311,9 @@ def parsear_anuncio_completo(html: str, room_id: str) -> dict:
         base = u.split("?")[0]
         if base not in fotos:
             fotos.append(base)
-    return {**dato, "titulo": titulo, "fotos_urls": fotos[:20]}
+    # Todas las fotos del anuncio, en el orden de la página, a 1200 px de ancho
+    # (la versión "original" pesa varios MB cada una).
+    return {**dato, "titulo": titulo, "fotos_urls": [f + "?im_w=1200" for f in fotos]}
 
 
 class LeerAnuncio(BaseModel):
