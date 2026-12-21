@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException
+from pydantic import BaseModel
 
 from app import supabase_client
 
@@ -294,3 +295,42 @@ async def actualizar(fuente: str, x_admin_key: str | None = Header(default=None)
         return await actualizar_fuente(fuente)
     except RuntimeError as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def parsear_anuncio_completo(html: str, room_id: str) -> dict:
+    """Lo que parsear_airbnb() lee, más el título y las URLs de las fotos,
+    para precargar la ficha de una unidad desde su anuncio."""
+    dato = parsear_airbnb(html, room_id)
+    t = re.search(r"<title[^>]*>(.*?)</title>", html, re.S)
+    titulo = None
+    if t:
+        import html as _h
+        titulo = _h.unescape(t.group(1)).split(" - ")[0].strip() or None
+    fotos = []
+    for u in re.findall(r'https://a0\.muscache\.com/im/pictures/[^"\\ ]*Hosting-%s[^"\\ ]*' % re.escape(room_id), html):
+        base = u.split("?")[0]
+        if base not in fotos:
+            fotos.append(base)
+    return {**dato, "titulo": titulo, "fotos_urls": fotos[:20]}
+
+
+class LeerAnuncio(BaseModel):
+    url: str
+
+
+@router.post("/admin/revision/leer-anuncio")
+async def leer_anuncio(body: LeerAnuncio, x_admin_key: str | None = Header(default=None)):
+    from app.admin import _verificar_admin_key
+    _verificar_admin_key(x_admin_key)
+    m = re.match(r"^https?://([a-z0-9-]+\.)?airbnb\.[a-z.]+/rooms/(\d{6,25})", body.url.strip(), re.I)
+    if not m:
+        raise HTTPException(status_code=400, detail="El link debe ser de un anuncio de Airbnb (…/rooms/<número>).")
+    room_id = m.group(2)
+    try:
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as cliente:
+            html = await _leer(cliente, f"https://www.airbnb.co.cr/rooms/{room_id}")
+        return parsear_anuncio_completo(html, room_id)
+    except ValueError as e:
+        raise HTTPException(status_code=502, detail=f"No se pudo leer el anuncio: {e}")
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"No se pudo conectar con Airbnb: {e}")
