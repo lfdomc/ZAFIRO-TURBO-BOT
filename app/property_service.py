@@ -186,6 +186,17 @@ async def guardar_y_reindexar_property(prop: dict) -> None:
         if detalles_listing:
             await _chunk(f"{nombre} — {nombre_unidad} — {', '.join(detalles_listing)}", "info", pid, uid)
 
+        # Inventario de la casa (utensilios, ropa de cama, controles, etc.):
+        # un fragmento por categoría para que Sofía pueda contestar "¿hay
+        # tetera?" o "¿cuántas almohadas hay?" solo con lo que está cargado.
+        for cat in unidad.get("inventario") or []:
+            items = [str(i).strip() for i in (cat.get("items") or []) if str(i).strip()]
+            if items:
+                await _chunk(
+                    f"{nombre} — {nombre_unidad} — Inventario de la casa ({cat.get('categoria', 'General')}): {'; '.join(items)}",
+                    "info", pid, uid,
+                )
+
         if unidad.get("rooms"):
             await _chunk(f"{nombre} — {nombre_unidad} — Distribución: {'; '.join(unidad['rooms'])}", "info", pid, uid)
 
