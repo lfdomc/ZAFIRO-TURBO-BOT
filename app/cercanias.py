@@ -5,10 +5,12 @@ salud pública y privada, restaurantes populares).
 Piezas:
 - Catálogo de lugares fijos + pin de cada propiedad: se guarda en
   `configuracion_general` (clave `lugaresCercanos`), sin cambios de esquema.
+- Rutas en carro (minutos y km por carretera) de cada propiedad a cada lugar,
+  consultadas una sola vez en Google Maps y guardadas junto al catálogo
+  (`rutas`). Un lugar sin ruta calculable se descarta: la distancia en línea
+  recta no se usa para responder.
 - Bloque `cercanias` dentro de `properties.datos`: los más cercanos de cada
-  categoría con su distancia EN LÍNEA RECTA desde el pin (haversine). No es
-  distancia por carretera ni tiempo en carro: siempre se presenta como
-  aproximada.
+  categoría por tiempo en carro, con sus minutos y km por carretera.
 - Fragmentos en `knowledge_chunks` (categoria "cercanias") para que la
   búsqueda semántica de Sofía los encuentre.
 - Respuesta directa en Telegram (sin Gemini) a preguntas de distancia,
@@ -26,7 +28,7 @@ logger = logging.getLogger("cercanias")
 
 CLAVE_CONFIG = "lugaresCercanos"
 CATEGORIA_CHUNK = "cercanias"
-METODO = "linea_recta"
+METODO = "google_maps"
 
 # (id, etiqueta, cuántos se guardan por propiedad)
 CATEGORIAS = (
@@ -134,24 +136,53 @@ def validar_pines(pines) -> tuple[dict[str, dict], list[str]]:
     return validos, errores
 
 
-def calcular_bloque(pin: dict, lugares: list[dict], fecha: str | None = None) -> dict | None:
-    """Bloque `cercanias` de una propiedad a partir de su pin. None si el pin no sirve."""
+def validar_rutas(rutas, ids_lugares: set[str]) -> tuple[dict[str, dict[str, dict]], list[str]]:
+    """rutas = {property_id: {lugar_id: {min, km}}} -> (válidas, errores).
+    Una ruta con valores no positivos o de un lugar desconocido es un error
+    (no se descarta en silencio: lo más probable es un dato mal copiado)."""
+    validas: dict[str, dict[str, dict]] = {}
+    errores: list[str] = []
+    if rutas in (None, {}):
+        return validas, errores
+    if not isinstance(rutas, dict):
+        return validas, ["'rutas' no es un objeto {property_id: {lugar_id: {min, km}}}"]
+    for pid, por_lugar in rutas.items():
+        if not isinstance(por_lugar, dict):
+            errores.append(f"rutas de {pid}: no es un objeto")
+            continue
+        for lid, r in por_lugar.items():
+            minutos = _numero((r or {}).get("min")) if isinstance(r, dict) else None
+            km = _numero((r or {}).get("km")) if isinstance(r, dict) else None
+            if lid not in ids_lugares:
+                errores.append(f"ruta {pid}/{lid}: lugar desconocido")
+            elif not minutos or minutos <= 0 or not km or km <= 0:
+                errores.append(f"ruta {pid}/{lid}: minutos o km inválidos")
+            else:
+                validas.setdefault(str(pid), {})[lid] = {"min": int(round(minutos)), "km": round(km, 2) if km < 1 else round(km, 1)}
+    return validas, errores
+
+
+def calcular_bloque(pin: dict, lugares: list[dict], fecha: str | None = None,
+                    rutas: dict[str, dict] | None = None) -> dict | None:
+    """Bloque `cercanias` de una propiedad: por categoría, los lugares con ruta
+    en carro conocida, del más corto al más largo en minutos. None si el pin no
+    sirve o no hay ninguna ruta (no se inventan distancias en línea recta)."""
     lat, lon = _numero((pin or {}).get("lat")), _numero((pin or {}).get("lon"))
-    if not _en_costa_rica(lat, lon):
+    if not _en_costa_rica(lat, lon) or not rutas:
         return None
     categorias = []
     for cid, etiqueta, tope in CATEGORIAS:
-        cercanos = sorted(
-            ((haversine_km((lat, lon), (l["lat"], l["lon"])), l) for l in lugares if l.get("categoria") == cid),
-            key=lambda x: x[0],
+        con_ruta = sorted(
+            ((rutas[l["id"]], l) for l in lugares if l.get("categoria") == cid and l["id"] in rutas),
+            key=lambda x: (x[0]["min"], x[0]["km"]),
         )[:tope]
-        if cercanos:
+        if con_ruta:
             categorias.append({
                 "id": cid, "etiqueta": etiqueta,
                 "items": [
                     {"id": l["id"], "nombre": l["nombre"], "tipo": l.get("tipo", ""),
-                     "km": round(d, 1), "maps": l.get("maps_url", "")}
-                    for d, l in cercanos
+                     "min": r["min"], "km": r["km"], "maps": l.get("maps_url", "")}
+                    for r, l in con_ruta
                 ],
             })
     if not categorias:
@@ -169,7 +200,23 @@ def calcular_bloque(pin: dict, lugares: list[dict], fecha: str | None = None) ->
 # ------------------------------------------------------------
 
 def _km(v) -> str:
-    return f"{float(v):.1f}".replace(".", ",")
+    """Distancia legible: menos de 1 km en metros ("700 m"), si no "3,0 km"."""
+    v = float(v)
+    if v < 1:
+        return f"{int(round(v * 1000))} m"
+    return f"{v:.1f}".replace(".", ",") + " km"
+
+
+def _dur(minutos) -> str:
+    m = int(minutos)
+    if m < 60:
+        return f"{m} min"
+    h, r = divmod(m, 60)
+    return f"{h} h" if r == 0 else f"{h} h {r} min"
+
+
+def _item(i: dict) -> str:
+    return f"{_dur(i['min'])} en carro ({_km(i['km'])} por carretera)"
 
 
 def textos_chunks_propiedad(nombre: str, bloque: dict | None) -> list[str]:
@@ -178,10 +225,10 @@ def textos_chunks_propiedad(nombre: str, bloque: dict | None) -> list[str]:
         items = cat.get("items") or []
         if not items:
             continue
-        lista = "; ".join(f"{i['nombre']} a {_km(i['km'])} km" for i in items)
+        lista = "; ".join(f"{i['nombre']} a {_item(i)}" for i in items)
         textos.append(
-            f"{nombre} — Cercanías, {cat.get('etiqueta', '').lower()} (distancia aproximada en línea recta "
-            f"desde la propiedad, no por carretera): {lista}"
+            f"{nombre} — Cercanías, {cat.get('etiqueta', '').lower()} (tiempo en carro y distancia por "
+            f"carretera desde la propiedad, según Google Maps, con tráfico típico): {lista}"
         )
     return textos
 
@@ -258,13 +305,19 @@ async def guardar_catalogo(catalogo: dict) -> tuple[dict, list[str]]:
     Devuelve (lo guardado, errores). Con errores no guarda nada."""
     lugares, err_l = validar_catalogo(catalogo)
     pines, err_p = validar_pines((catalogo or {}).get("pines") or {})
-    errores = err_l + err_p
+    # Si el JSON no trae rutas se conservan las ya guardadas (un JSON viejo no las borra).
+    previas = await obtener_catalogo_guardado()
+    crudas = (catalogo or {}).get("rutas")
+    rutas, err_r = validar_rutas(crudas if crudas else previas.get("rutas"), {l["id"] for l in lugares})
+    errores = err_l + err_p + err_r
     if errores or not lugares:
         return {}, errores or ["El catálogo no tiene lugares."]
     guardado = {
-        "fecha": datetime.now(timezone.utc).date().isoformat(),
+        "fecha": str(((catalogo or {}).get("fecha_rutas") if crudas else previas.get("fecha"))
+                     or datetime.now(timezone.utc).date().isoformat()),
         "lugares": lugares,
         "pines": pines,
+        "rutas": rutas,
     }
     if not await supabase_client.upsert_configuracion_general(CLAVE_CONFIG, guardado):
         return {}, ["No se pudo guardar el catálogo en Supabase."]
@@ -280,15 +333,19 @@ async def recalcular_todas() -> dict:
     cat = await obtener_catalogo_guardado()
     lugares, _ = validar_catalogo(cat)
     pines = cat.get("pines") or {}
+    rutas = cat.get("rutas") or {}
     if not lugares or not pines:
         raise ValueError("No hay catálogo de lugares guardado; importalo primero.")
-    resumen = {"propiedades": 0, "sin_pin": [], "fallidas": [], "chunks": 0}
+    resumen = {"propiedades": 0, "sin_pin": [], "sin_rutas": [], "fallidas": [], "chunks": 0}
     for fila in await supabase_client.listar_propiedades_con_datos():
         pid, nombre = fila["id"], fila["nombre"]
         pin = pines.get(pid)
-        bloque = calcular_bloque(pin, lugares, cat.get("fecha")) if pin else None
-        if not bloque:
+        if not pin:
             resumen["sin_pin"].append(pid)
+            continue
+        bloque = calcular_bloque(pin, lugares, cat.get("fecha"), rutas.get(pid))
+        if not bloque:
+            resumen["sin_rutas"].append(pid)
             continue
         datos = dict(fila.get("datos") or {})
         datos["cercanias"] = bloque
@@ -354,7 +411,7 @@ def interpretar(texto: str) -> dict:
     }
 
 
-_AVISO = "Distancias aproximadas en línea recta desde la propiedad; por carretera suele ser más y el tiempo en carro varía."
+_AVISO = "Tiempo en carro y distancia por carretera según Google Maps, con tráfico típico; pueden variar con el tráfico y el clima."
 
 
 def formatear_propiedad(nombre: str, bloque: dict, categorias: list[str] | None, resumen: bool = False) -> str | None:
@@ -369,7 +426,7 @@ def formatear_propiedad(nombre: str, bloque: dict, categorias: list[str] | None,
         if not items:
             continue
         lineas.append(f"{EMOJIS.get(c.get('id'), '•')} {c.get('etiqueta', '')}")
-        lineas += [f"• {i['nombre']} — {_km(i['km'])} km" for i in items]
+        lineas += [f"• {i['nombre']} — {_item(i)}" for i in items]
         lineas.append("")
     lineas.append(f"ℹ️ {_AVISO}")
     return "\n".join(lineas)

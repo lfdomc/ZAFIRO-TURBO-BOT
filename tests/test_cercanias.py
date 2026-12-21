@@ -20,6 +20,15 @@ LUGARES = [
     _lugar("r1", "restaurante", 9.6110, -84.6156, nota="Comida típica"),
 ]
 PIN = {"lat": 9.6059, "lon": -84.6157}
+RUTAS = {
+    "a1": {"min": 111, "km": 89.6},
+    "p1": {"min": 8, "km": 3.0},
+    "p2": {"min": 13, "km": 8.4},
+    "p3": {"min": 19, "km": 10.8},
+    "p4": {"min": 300, "km": 230.0},
+    "h1": {"min": 4, "km": 1.5},
+    "r1": {"min": 2, "km": 0.7},
+}
 
 
 def test_haversine_un_grado_de_latitud():
@@ -49,22 +58,40 @@ def test_validar_pines():
     assert cercanias.validar_pines(None)[0] == {}
 
 
-def test_calcular_bloque_ordena_y_respeta_topes():
-    b = cercanias.calcular_bloque(PIN, LUGARES, "2026-12-21")
-    assert b["metodo"] == "linea_recta" and b["fecha"] == "2026-12-21"
+def test_validar_rutas():
+    ids = {"a1", "p1"}
+    ok, err = cercanias.validar_rutas({"praia": {"a1": {"min": 111.4, "km": 89.64}, "zz": {"min": 5, "km": 1}, "p1": {"min": 0, "km": 3}}}, ids)
+    assert ok == {"praia": {"a1": {"min": 111, "km": 89.6}}}
+    assert len(err) == 2
+    assert cercanias.validar_rutas(None, ids) == ({}, [])
+    assert cercanias.validar_rutas([1], ids)[1]
+
+
+def test_calcular_bloque_ordena_por_minutos_y_respeta_topes():
+    b = cercanias.calcular_bloque(PIN, LUGARES, "2026-12-21", RUTAS)
+    assert b["metodo"] == "google_maps" and b["fecha"] == "2026-12-21"
     playas = next(c for c in b["categorias"] if c["id"] == "playa")["items"]
-    assert [i["id"] for i in playas] == ["p1", "p2", "p3"]          # Jacó 1,6 km, Hermosa ~6 km, Herradura ~7,5 km; tope 3: la de Guanacaste queda fuera
-    assert [i["km"] for i in playas] == sorted(i["km"] for i in playas)
-    assert all(isinstance(i["km"], float) for i in playas)
-    assert cercanias.calcular_bloque({"lat": 0, "lon": 0}, LUGARES) is None
-    assert cercanias.calcular_bloque(PIN, []) is None
+    assert [i["id"] for i in playas] == ["p1", "p2", "p3"]          # por minutos; tope 3 deja fuera la más lejana
+    assert playas[0] == {"id": "p1", "nombre": "Lugar p1", "tipo": "", "min": 8, "km": 3.0, "maps": ""}
+    # un lugar sin ruta se descarta (no hay respaldo en línea recta)
+    sin_p2 = {k: v for k, v in RUTAS.items() if k != "p2"}
+    b2 = cercanias.calcular_bloque(PIN, LUGARES, "2026-12-21", sin_p2)
+    assert [i["id"] for i in next(c for c in b2["categorias"] if c["id"] == "playa")["items"]] == ["p1", "p3", "p4"]
+    assert cercanias.calcular_bloque(PIN, LUGARES, "2026-12-21", None) is None
+    assert cercanias.calcular_bloque(PIN, LUGARES, "2026-12-21", {}) is None
+    assert cercanias.calcular_bloque({"lat": 0, "lon": 0}, LUGARES, "2026-12-21", RUTAS) is None
+
+
+def test_formato_de_distancias_y_tiempos():
+    assert cercanias._dur(8) == "8 min" and cercanias._dur(111) == "1 h 51 min" and cercanias._dur(120) == "2 h"
+    assert cercanias._km(3.0) == "3,0 km" and cercanias._km(0.7) == "700 m" and cercanias._km(89.6) == "89,6 km"
 
 
 def test_textos_chunks():
-    b = cercanias.calcular_bloque(PIN, LUGARES, "2026-12-21")
+    b = cercanias.calcular_bloque(PIN, LUGARES, "2026-12-21", RUTAS)
     textos = cercanias.textos_chunks_propiedad("Casa Praia", b)
-    assert any(t.startswith("Casa Praia — Cercanías, playas") and "Lugar p1 a 1,6 km" in t for t in textos)
-    assert all("en línea recta" in t for t in textos)
+    assert any(t.startswith("Casa Praia — Cercanías, playas") and "Lugar p1 a 8 min en carro (3,0 km por carretera)" in t for t in textos)
+    assert all("Google Maps" in t for t in textos)
     zonas = cercanias.textos_chunks_zona(LUGARES)
     assert any(t.startswith("Zona Jacó") and "Lugar a1" in t for t in zonas)          # aeropuertos "general" entran en todas
     assert any(t.startswith("Zona Guanacaste") and "Lugar p4" in t for t in zonas)
@@ -122,10 +149,11 @@ def run(coro):
 
 
 def test_responder_propiedad(falso_supabase):
-    bloque = cercanias.calcular_bloque(PIN, LUGARES, "2026-12-21")
+    bloque = cercanias.calcular_bloque(PIN, LUGARES, "2026-12-21", RUTAS)
     falso_supabase["props"]["praia"] = {"name": "Casa Praia", "cercanias": bloque}
     r = run(cercanias.responder("¿Qué tan lejos está el aeropuerto de Casa Praia?", "praia"))
-    assert "Casa Praia" in r and "Lugar a1" in r and "km" in r and "línea recta" in r and "Lugar p1" not in r
+    assert "Casa Praia" in r and "Lugar a1 — 1 h 51 min en carro (89,6 km por carretera)" in r and "Google Maps" in r
+    assert "Lugar p1" not in r and "línea recta" not in r
     resumen = run(cercanias.responder("qué hay cerca de la casa", "praia"))
     assert "Lugar p1" in resumen and "Lugar h1" in resumen
     # sin palabra de distancia, sin categoría, con "mercadeo" o sin bloque guardado: sigue el flujo normal
@@ -146,11 +174,13 @@ def test_responder_zona(falso_supabase):
 
 
 def test_recalcular_todas(falso_supabase):
-    falso_supabase["config"]["lugaresCercanos"] = {"fecha": "2026-12-21", "lugares": LUGARES, "pines": {"praia": PIN}}
+    falso_supabase["config"]["lugaresCercanos"] = {"fecha": "2026-12-21", "lugares": LUGARES, "pines": {"praia": PIN, "sinruta": PIN}, "rutas": {"praia": RUTAS}}
     falso_supabase["props"]["praia"] = {"name": "Casa Praia", "group": "jaco", "zone": "Jacó", "units": []}
     falso_supabase["props"]["sinpin"] = {"name": "Sin pin"}
+    falso_supabase["props"]["sinruta"] = {"name": "Sin ruta"}
     resumen = run(cercanias.recalcular_todas())
-    assert resumen["propiedades"] == 1 and resumen["sin_pin"] == ["sinpin"] and resumen["fallidas"] == []
+    assert resumen["propiedades"] == 1 and resumen["sin_pin"] == ["sinpin"] and resumen["sin_rutas"] == ["sinruta"]
+    assert resumen["fallidas"] == []
     pid, datos = falso_supabase["upserts"][0]
     assert pid == "praia" and datos["cercanias"]["fecha"] == "2026-12-21" and datos["units"] == []
     assert ("praia", "cercanias") in falso_supabase["borrados"] and (None, "cercanias") in falso_supabase["borrados"]
@@ -160,3 +190,24 @@ def test_recalcular_todas(falso_supabase):
 def test_recalcular_sin_catalogo(falso_supabase):
     with pytest.raises(ValueError):
         run(cercanias.recalcular_todas())
+
+
+def test_guardar_catalogo_con_rutas_y_conserva_las_previas(falso_supabase, monkeypatch):
+    guardados = []
+
+    async def upsert(clave, valor):
+        guardados.append((clave, valor))
+        falso_supabase["config"][clave] = valor
+        return True
+
+    monkeypatch.setattr(cercanias.supabase_client, "upsert_configuracion_general", upsert)
+    cat = {"lugares": LUGARES, "pines": {"praia": PIN}, "rutas": {"praia": RUTAS}, "fecha_rutas": "2026-12-21"}
+    g, err = run(cercanias.guardar_catalogo(cat))
+    assert not err and g["fecha"] == "2026-12-21" and g["rutas"]["praia"]["a1"] == {"min": 111, "km": 89.6}
+    # un JSON viejo sin rutas no las borra
+    g2, err2 = run(cercanias.guardar_catalogo({"lugares": LUGARES, "pines": {"praia": PIN}}))
+    assert not err2 and g2["rutas"] == g["rutas"] and g2["fecha"] == "2026-12-21"
+    # una ruta a un lugar desconocido bloquea todo el guardado
+    n = len(guardados)
+    g3, err3 = run(cercanias.guardar_catalogo({**cat, "rutas": {"praia": {"nope": {"min": 5, "km": 1}}}}))
+    assert err3 and g3 == {} and len(guardados) == n
