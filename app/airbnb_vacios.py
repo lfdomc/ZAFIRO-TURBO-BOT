@@ -76,8 +76,15 @@ def _presentacion(html: str) -> dict:
 
 
 def _titulo_anuncio(pdp: dict, html: str) -> str | None:
+    """Título tal cual lo escribió el anfitrión (`source`), sin la traducción
+    automática que Airbnb muestra según el idioma de la página."""
     t = pdp.get("title")
-    if isinstance(t, str) and _limpio(t):
+    if isinstance(t, dict):
+        c = t.get("content") or {}
+        original = _limpio(c.get("source") or c.get("localizedString") or c.get("localizedStringWithTranslationPreference") or "")
+        if original:
+            return original
+    elif isinstance(t, str) and _limpio(t):
         return _limpio(t)
     m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S)
     if m:

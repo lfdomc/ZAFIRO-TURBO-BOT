@@ -14,7 +14,8 @@ def _desc(t):
 
 
 PDP = {
-    "title": "Vista al mar en Mar a Mar Caletas",
+    "title": {"content": {"localizedString": "Skyhome con vistas a la montaña (6 millas) AC",
+                          "source": "Skyhome Mountain & Park Views NearAirport(6mi) AC"}},
     "rules": {"groupItems": [
         {"title": "Reglas de la casa estándar", "items": [
             {"title": "Hasta 6 huéspedes", "id": "HOUSE_RULES_PERSON_CAPACITY"},
@@ -114,7 +115,7 @@ async def _completar(monkeypatch):
 
 def test_titulo_y_aplicar_titulos():
     pol = av.extraer_politicas(_html(PDP))
-    assert pol["titulo"] == "Vista al mar en Mar a Mar Caletas"
+    assert pol["titulo"] == "Skyhome Mountain & Park Views NearAirport(6mi) AC"  # original, no la traducción
     prop = {"units": [
         {"id": "u1", "name": "Qbo 1422", "listing": {"airbnbUrl": "https://www.airbnb.co.cr/rooms/111111"}},
         {"id": "u2", "name": "Con titulo", "listing": {"airbnbUrl": "https://www.airbnb.co.cr/rooms/222222", "airbnbTitle": "Ya estaba"}},
@@ -122,10 +123,15 @@ def test_titulo_y_aplicar_titulos():
     ]}
     nueva, nombres = av.aplicar_titulos(prop, {"111111": pol, "222222": pol})
     assert nombres == ["Qbo 1422"]
-    assert nueva["units"][0]["listing"]["airbnbTitle"] == "Vista al mar en Mar a Mar Caletas"
+    assert nueva["units"][0]["listing"]["airbnbTitle"] == "Skyhome Mountain & Park Views NearAirport(6mi) AC"
     assert nueva["units"][1]["listing"]["airbnbTitle"] == "Ya estaba"
     assert "airbnbTitle" not in prop["units"][0]["listing"]  # no muta
     assert av._ids_sin_titulo(prop) == ["111111"]
+
+
+def test_titulo_sin_source_usa_el_texto_mostrado():
+    pdp = dict(PDP); pdp["title"] = {"content": {"localizedString": "Casa Y"}}
+    assert av.extraer_politicas(_html(pdp))["titulo"] == "Casa Y"
 
 
 def test_titulo_desde_etiqueta_title_si_falta_en_pdp():
