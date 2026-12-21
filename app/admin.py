@@ -94,7 +94,32 @@ async def eliminar_propiedad(property_id: str, x_admin_key: str | None = Header(
 @router.get("/admin/campos")
 async def listar_campos(x_admin_key: str | None = Header(default=None)):
     _verificar_admin_key(x_admin_key)
-    return await supabase_client.listar_campos_personalizados()
+    campos = await supabase_client.listar_campos_personalizados()
+    # Los campos "vacio_xxxxxxxx" los crea el panel de Vacíos de información
+    # al responder una pregunta; su etiqueta es solo el inicio del mensaje del
+    # huésped. Se les agrega `descripcion` con la casa/unidad, la pregunta
+    # completa y la respuesta guardada, para que se entienda qué es cada uno.
+    if any(str(c.get("id", "")).startswith("vacio_") for c in campos):
+        try:
+            vacios = await supabase_client.listar_vacios_informacion(solo_abiertos=False)
+        except Exception as e:
+            logger.warning(f"No se pudieron traer los vacíos para describir los campos: {e}")
+            vacios = []
+        por_prefijo = {str(v["id"])[:8]: v for v in vacios}
+        for c in campos:
+            cid = str(c.get("id", ""))
+            if not cid.startswith("vacio_"):
+                continue
+            v = por_prefijo.get(cid[len("vacio_"):])
+            if v:
+                c["descripcion"] = {
+                    "propiedad": v.get("nombre_propiedad"),
+                    "unidad": v.get("etiqueta_unidad"),
+                    "pregunta": v.get("pregunta"),
+                    "respuesta": v.get("respuesta"),
+                    "veces": v.get("veces_detectado"),
+                }
+    return campos
 
 
 # ------------------------------------------------------------
