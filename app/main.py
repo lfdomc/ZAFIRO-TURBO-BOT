@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones, revision_externa
+from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones, revision_externa, cercanias
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("airbnb_admin_bot")
@@ -839,6 +839,18 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
     # pregunta genérica ("¿cuál es el código?") nunca reutiliza la
     # respuesta cacheada ni el historial de una casa distinta.
     property_id_mencionada, unit_id_mencionado, propiedades_ambiguas = await _detectar_property_y_unidad(texto_usuario)
+
+    # --- Distancias y lugares cercanos (aeropuertos, playas, hospitales, restaurantes...):
+    # se contestan directo con los kilómetros calculados, sin pasar por Gemini, para
+    # que el número salga exacto. Ante cualquier duda devuelve None y sigue el flujo normal. ---
+    try:
+        respuesta_cercania = await cercanias.responder(texto_usuario, property_id_mencionada, propiedades_ambiguas)
+    except Exception as e:
+        logger.warning(f"Respuesta directa de cercanías falló (sigue el flujo normal): {e}")
+        respuesta_cercania = None
+    if respuesta_cercania:
+        await telegram_client.enviar_mensaje(chat_id, respuesta_cercania)
+        return {"ok": True}
 
     # --- Caché de FAQ: pregunta idéntica repetida (de la MISMA propiedad) no vuelve a gastar embedding + Gemini ---
     clave_cache = f"{property_id_mencionada or 'general'}::{unit_id_mencionado or 'sinunidad'}::{_normalizar_para_cache(texto_usuario)}"

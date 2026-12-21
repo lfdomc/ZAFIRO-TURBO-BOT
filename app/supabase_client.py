@@ -126,6 +126,18 @@ async def borrar_chunks_de_property(property_id: str | None) -> None:
             logger.error(f"Error borrando chunks previos de {property_id}: HTTP {resp.status_code}: {resp.text}")
 
 
+async def borrar_chunks_por_categoria(property_id: str | None, categoria: str) -> None:
+    """Borra solo los fragmentos de UNA categoría de una propiedad
+    (property_id=None: los globales). Lo usa cercanias para regenerar sus
+    fragmentos sin reindexar el resto de la propiedad."""
+    filtro = "property_id=is.null" if property_id is None else f"property_id=eq.{property_id}"
+    url = f"{_base_url()}/rest/v1/knowledge_chunks?{filtro}&categoria=eq.{categoria}"
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.delete(url, headers={**_headers(), "Prefer": "return=minimal"})
+        if resp.status_code not in (200, 204):
+            logger.error(f"Error borrando chunks '{categoria}' de {property_id}: HTTP {resp.status_code}: {resp.text}")
+
+
 async def insertar_chunk(
     contenido: str,
     embedding: list[float],
@@ -1192,4 +1204,8 @@ async def obtener_todo_para_export() -> dict:
             "masterTable": masterTable_derivado,
             "properties": propiedades,
         }
+        # Catálogo de lugares cercanos (aeropuertos, playas, hospitales...):
+        # va en el export para que exportar -> importar no lo pierda.
+        if isinstance(config.get("lugaresCercanos"), dict):
+            resultado["lugaresCercanos"] = config["lugaresCercanos"]
         return resultado

@@ -6,7 +6,7 @@ para que ambos caminos generen exactamente los mismos fragmentos.
 """
 import logging
 
-from app import gemini_client, supabase_client
+from app import cercanias, gemini_client, supabase_client
 
 logger = logging.getLogger("property_service")
 
@@ -235,6 +235,10 @@ async def guardar_y_reindexar_property(prop: dict) -> None:
             etiqueta = etiquetas_campos.get(clave, clave)
             await _chunk(f"{nombre} — {nombre_unidad} — {etiqueta}: {valor}", "info", pid, uid)
 
+    # Lugares cercanos (aeropuertos, playas, hospitales...) ya calculados en
+    # prop["cercanias"]: se indexan acá porque el borrado de arriba los limpió.
+    await cercanias.indexar_propiedad(pid, nombre, prop.get("cercanias"))
+
 
 async def reindexar_general(datos: dict) -> None:
     """Igual que guardar_y_reindexar_property, pero para la info de
@@ -277,3 +281,18 @@ async def reindexar_general(datos: dict) -> None:
 
     for faq in general.get("faqs", []):
         await _chunk(f"General — FAQ: {faq.get('q', '')} => {faq.get('a', '')}", "faq", None)
+
+    # Catálogo de lugares cercanos: si el JSON lo trae se valida y se guarda;
+    # si no, se usa el que ya está en Supabase (así un JSON viejo no lo borra).
+    # Los fragmentos por zona se regeneran siempre porque el borrado global
+    # de arriba también se llevó los de cercanías.
+    catalogo = datos.get("lugaresCercanos")
+    if isinstance(catalogo, dict):
+        guardado, errores = await cercanias.guardar_catalogo(catalogo)
+        if errores:
+            logger.warning(f"Catálogo de lugares cercanos no guardado: {errores[:5]}")
+    else:
+        guardado = await cercanias.obtener_catalogo_guardado()
+    lugares, _ = cercanias.validar_catalogo(guardado or {})
+    if lugares:
+        await cercanias.indexar_zonas(lugares)

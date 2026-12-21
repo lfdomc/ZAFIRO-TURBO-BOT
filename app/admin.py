@@ -6,7 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import Response
 
 from app.config import settings
-from app import supabase_client, property_service, state, fuente_externa, completitud, email_client, graficos_informe
+from app import supabase_client, property_service, state, fuente_externa, completitud, email_client, graficos_informe, cercanias
 
 logger = logging.getLogger("admin")
 router = APIRouter()
@@ -794,6 +794,57 @@ async def enviar_informe_mensual(
 async def estado_importacion(x_admin_key: str | None = Header(default=None)):
     _verificar_admin_key(x_admin_key)
     return state.obtener_estado_importacion()
+
+
+# ------------------------------------------------------------
+# Lugares cercanos (aeropuertos, parques, playas, hospitales, restaurantes).
+# Importar guarda el catálogo + los pines y recalcula `cercanias` de cada
+# propiedad; recalcular repite solo el cálculo con el catálogo guardado
+# (por si se corrigió un pin). Corre en segundo plano: regenera
+# fragmentos con embeddings y puede tardar un par de minutos.
+# ------------------------------------------------------------
+
+async def _correr_recalculo_cercanias():
+    cercanias.ESTADO.update(corriendo=True, mensaje="Recalculando cercanías…", resumen=None, error=None)
+    try:
+        resumen = await cercanias.recalcular_todas()
+        cercanias.ESTADO.update(corriendo=False, mensaje="Listo", resumen=resumen)
+        await _disparar_redeploy_sitio()
+    except Exception as e:
+        logger.error(f"Error recalculando cercanías: {e}")
+        cercanias.ESTADO.update(corriendo=False, mensaje="Falló", error=str(e))
+
+
+@router.post("/admin/lugares/importar")
+async def importar_lugares(catalogo: dict, x_admin_key: str | None = Header(default=None)):
+    _verificar_admin_key(x_admin_key)
+    if cercanias.ESTADO["corriendo"]:
+        raise HTTPException(status_code=409, detail="Ya hay un recálculo de cercanías en curso.")
+    guardado, errores = await cercanias.guardar_catalogo(catalogo)
+    if errores:
+        raise HTTPException(status_code=400, detail={"mensaje": "Catálogo inválido; no se guardó nada.", "errores": errores[:20]})
+    asyncio.create_task(_correr_recalculo_cercanias())
+    return {"ok": True, "lugares": len(guardado["lugares"]), "pines": len(guardado["pines"]),
+            "mensaje": "Catálogo guardado; recalculando cercanías en segundo plano."}
+
+
+@router.post("/admin/lugares/recalcular")
+async def recalcular_lugares(x_admin_key: str | None = Header(default=None)):
+    _verificar_admin_key(x_admin_key)
+    if cercanias.ESTADO["corriendo"]:
+        raise HTTPException(status_code=409, detail="Ya hay un recálculo de cercanías en curso.")
+    cat = await cercanias.obtener_catalogo_guardado()
+    if not cat.get("lugares"):
+        raise HTTPException(status_code=400, detail="No hay catálogo guardado; usá /admin/lugares/importar primero.")
+    asyncio.create_task(_correr_recalculo_cercanias())
+    return {"ok": True, "mensaje": "Recalculando cercanías en segundo plano."}
+
+
+@router.get("/admin/lugares/estado")
+async def estado_lugares(x_admin_key: str | None = Header(default=None)):
+    _verificar_admin_key(x_admin_key)
+    cat = await cercanias.obtener_catalogo_guardado()
+    return {**cercanias.ESTADO, "lugares": len(cat.get("lugares") or []), "pines": len(cat.get("pines") or {}), "fecha": cat.get("fecha")}
 
 
 # ------------------------------------------------------------
