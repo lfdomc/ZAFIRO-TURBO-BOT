@@ -70,6 +70,21 @@ def _normalizar(texto: str) -> str:
     return re.sub(r"\s+", " ", texto).strip()
 
 
+def _palabra_parecida(palabra: str, tokens: list[str]) -> bool:
+    """True si alguna palabra del mensaje se parece lo bastante a `palabra`
+    como para ser un error de escritura (ej. "mistico" por "mistica": una
+    letra distinta). Solo para palabras de 5+ letras, con un umbral alto
+    (0.8) y la misma letra inicial, para no confundir nombres distintos."""
+    if len(palabra) < 5:
+        return False
+    for t in tokens:
+        if len(t) < 5 or t[0] != palabra[0] or abs(len(t) - len(palabra)) > 1:
+            continue
+        if difflib.SequenceMatcher(None, palabra, t).ratio() >= 0.8:
+            return True
+    return False
+
+
 async def _detectar_property_y_unidad(texto_usuario: str) -> tuple[str | None, str | None, list[str]]:
     """Devuelve (property_id, unit_id, ambiguas). `ambiguas` viene con
     los nombres de las propiedades candidatas SOLO cuando el mensaje
@@ -111,6 +126,17 @@ async def _detectar_property_y_unidad(texto_usuario: str) -> tuple[str | None, s
         palabras = [w for w in _normalizar(f["nombre"]).split() if len(w) >= 3 and w not in PALABRAS_GENERICAS]
         if any(w in texto_norm for w in palabras):
             coincidencias_prop.add(f["id"])
+
+    if not coincidencias_prop:
+        # Sin coincidencia exacta: se prueba con tolerancia a errores de
+        # escritura de una letra ("Casa Mistico" → Casa Mística). Solo se
+        # usa si no hubo ninguna coincidencia exacta, así nunca le gana a
+        # un nombre bien escrito.
+        tokens_mensaje = texto_norm.split()
+        for f in filas:
+            palabras = [w for w in _normalizar(f["nombre"]).split() if len(w) >= 5 and w not in PALABRAS_GENERICAS]
+            if any(_palabra_parecida(w, tokens_mensaje) for w in palabras):
+                coincidencias_prop.add(f["id"])
 
     if len(coincidencias_prop) == 1:
         property_id = coincidencias_prop.pop()
