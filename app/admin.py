@@ -126,7 +126,7 @@ async def listar_campos(x_admin_key: str | None = Header(default=None)):
 # Vacíos de información — preguntas que Sofía no pudo responder pero sí
 # identificó de qué propiedad se trataba (ver factor_tiene_info en
 # main.py). Se listan acá para que el equipo las responda una vez; la
-# respuesta queda como campo personalizado de la unidad/propiedad y se
+# respuesta queda en la lista `vaciosResueltos` de la unidad/propiedad y se
 # reindexa, así Sofía ya la tiene disponible la próxima vez.
 # ------------------------------------------------------------
 
@@ -154,25 +154,25 @@ async def responder_vacio_informacion(vacio_id: str, payload: dict, x_admin_key:
     if not prop:
         raise HTTPException(status_code=404, detail="La propiedad de este vacío ya no existe.")
 
-    # Se guarda como campo personalizado — de la unidad puntual si se
-    # identificó, o de la propiedad completa si no — usando la misma
-    # clave estable que ya usa property_service para reindexar. Así
-    # queda visible/editable después en la ficha normal de la
-    # propiedad, no solo como un dato flotante.
-    clave_campo = f"vacio_{vacio_id[:8]}"
-    etiqueta_campo = f"Vacío resuelto: {vacio['pregunta'][:60]}"
-
+    # Se guarda dentro de la propia unidad (o de la propiedad si no se
+    # identificó la unidad), en su lista `vaciosResueltos`, y NO como campo
+    # personalizado: así queda en cada casa, visible al final de su página y
+    # editable en su ficha, y no engorda la lista general de campos.
+    destino = None
     if unit_id:
-        unidad = next((u for u in prop.get("units", []) or [] if u.get("id") == unit_id), None)
-        if unidad is None:
+        destino = next((u for u in prop.get("units", []) or [] if u.get("id") == unit_id), None)
+        if destino is None:
             raise HTTPException(status_code=404, detail="La unidad de este vacío ya no existe en la propiedad.")
-        unidad.setdefault("camposPersonalizados", {})[clave_campo] = respuesta
     else:
-        prop.setdefault("camposPersonalizados", {})[clave_campo] = respuesta
+        destino = prop
+    lista = destino.setdefault("vaciosResueltos", [])
+    entrada = {"id": f"vacio_{vacio_id[:8]}", "pregunta": vacio["pregunta"].strip(), "respuesta": respuesta}
+    existente = next((x for x in lista if x.get("id") == entrada["id"]), None)
+    if existente:
+        existente.update(entrada)
+    else:
+        lista.append(entrada)
 
-    await supabase_client.crear_campo_personalizado(
-        clave_campo, etiqueta_campo, tipo="texto", nivel="unidad" if unit_id else "propiedad",
-    )
     try:
         await property_service.guardar_y_reindexar_property(prop)
     except Exception as e:

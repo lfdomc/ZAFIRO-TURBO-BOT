@@ -130,6 +130,13 @@ async def guardar_y_reindexar_property(prop: dict) -> None:
             etiqueta = etiquetas_campos.get(clave, clave)
             await _chunk(f"{nombre} — {etiqueta}: {valor}", "info", pid)
 
+    for vr in prop.get("vaciosResueltos") or []:
+        if vr.get("pregunta") and vr.get("respuesta"):
+            await _chunk(
+                f"{nombre} — Pregunta de un huésped ya resuelta por el equipo: {vr['pregunta']} Respuesta del equipo: {vr['respuesta']}",
+                "info", pid,
+            )
+
     if prop.get("mercadeo"):
         # Mensaje de mercadeo a nivel propiedad (genérico, sirve para todas
         # sus unidades) para consultas antes de reservar. Cuando el mensaje
@@ -185,6 +192,13 @@ async def guardar_y_reindexar_property(prop: dict) -> None:
                 detalles_listing.append(f"{etiqueta}: {listing[campo]}")
         if detalles_listing:
             await _chunk(f"{nombre} — {nombre_unidad} — {', '.join(detalles_listing)}", "info", pid, uid)
+
+        for vr in unidad.get("vaciosResueltos") or []:
+            if vr.get("pregunta") and vr.get("respuesta"):
+                await _chunk(
+                    f"{nombre} — {nombre_unidad} — Pregunta de un huésped ya resuelta por el equipo: {vr['pregunta']} Respuesta del equipo: {vr['respuesta']}",
+                    "info", pid, uid,
+                )
 
         # Inventario de la casa (utensilios, ropa de cama, controles, etc.):
         # un fragmento por categoría para que Sofía pueda contestar "¿hay
