@@ -65,6 +65,18 @@ async def responder_callback(callback_query_id: str, texto: str | None = None) -
 
 
 async def editar_mensaje(chat_id: int, message_id: int, texto: str) -> None:
+    """Cambia el texto del mensaje. Al no mandar reply_markup, Telegram
+    también le quita los botones inline que tuviera."""
     url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/editMessageText"
     async with httpx.AsyncClient(timeout=15.0) as client:
         await client.post(url, json={"chat_id": chat_id, "message_id": message_id, "text": texto})
+
+
+async def editar_botones(chat_id: int, message_id: int, botones: list[list[dict]]) -> None:
+    """Reemplaza solo los botones inline de un mensaje, sin tocar su texto."""
+    url = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/editMessageReplyMarkup"
+    payload = {"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": botones}}
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(url, json=payload)
+        if resp.status_code != 200:
+            logger.warning(f"Falló editar_botones: {resp.text}")

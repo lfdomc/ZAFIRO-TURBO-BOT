@@ -1228,3 +1228,129 @@ async def obtener_todo_para_export() -> dict:
         if isinstance(config.get("lugaresCercanos"), dict):
             resultado["lugaresCercanos"] = config["lugaresCercanos"]
         return resultado
+
+
+# ------------------------------------------------------------
+# Retroalimentación — calificación 👍/👎 de las respuestas del bot desde
+# Telegram (tabla respuestas_feedback). Todo es "mejor esfuerzo": si la
+# tabla no existe todavía o Supabase falla, el bot sigue respondiendo
+# normal, solo sin botones de calificación.
+# ------------------------------------------------------------
+
+_COLUMNAS_FEEDBACK = (
+    "id,creado_en,telegram_id,chat_id,historial_message_id,prompt_message_id,property_id,unit_id,"
+    "pregunta,respuesta_bot,confianza,tipo_consulta,calificacion,motivo,respuesta_sugerida,"
+    "calificado_en,estado"
+)
+
+
+async def registrar_feedback(
+    telegram_id: str, chat_id: int, historial_message_id: int | None,
+    property_id: str | None, unit_id: str | None, pregunta: str, respuesta_bot: str,
+    confianza: str | None, tipo_consulta: str | None,
+) -> int | None:
+    """Crea la fila (sin calificar) de una respuesta del bot y devuelve su
+    id, que viaja en el callback_data de los botones. None si falla."""
+    payload = {
+        "telegram_id": telegram_id, "chat_id": chat_id, "historial_message_id": historial_message_id,
+        "property_id": property_id, "unit_id": unit_id,
+        "pregunta": (pregunta or "")[:4000], "respuesta_bot": (respuesta_bot or "")[:4000],
+        "confianza": confianza, "tipo_consulta": tipo_consulta,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{_base_url()}/rest/v1/respuestas_feedback", json=payload,
+                headers={**_headers(), "Prefer": "return=representation"},
+            )
+            if resp.status_code in (200, 201):
+                filas = resp.json()
+                return filas[0]["id"] if filas else None
+            logger.error(f"Error registrando feedback: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo registrando feedback: {e}")
+    return None
+
+
+async def actualizar_feedback(feedback_id: int, campos: dict, solo_sin_calificar: bool = False) -> bool:
+    """PATCH de una fila de feedback. Con solo_sin_calificar=True solo
+    actualiza si todavía no tenía calificación (evita pisar una calificación
+    previa con un doble toque). Devuelve True si se modificó una fila."""
+    filtro = f"id=eq.{feedback_id}" + ("&calificacion=is.null" if solo_sin_calificar else "")
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.patch(
+                f"{_base_url()}/rest/v1/respuestas_feedback?{filtro}", json=campos,
+                headers={**_headers(), "Prefer": "return=representation"},
+            )
+            if resp.status_code in (200, 204):
+                return bool(resp.json()) if resp.status_code == 200 else True
+            logger.error(f"Error actualizando feedback {feedback_id}: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo actualizando feedback {feedback_id}: {e}")
+    return False
+
+
+async def obtener_feedback(feedback_id: int) -> dict | None:
+    url = f"{_base_url()}/rest/v1/respuestas_feedback?id=eq.{feedback_id}&select={_COLUMNAS_FEEDBACK}&limit=1"
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(url, headers=_headers())
+        if resp.status_code == 200:
+            filas = resp.json()
+            return filas[0] if filas else None
+        logger.error(f"Error leyendo feedback {feedback_id}: HTTP {resp.status_code}: {resp.text}")
+        return None
+
+
+async def obtener_feedback_por_prompt(prompt_message_id: int) -> dict | None:
+    """Fila cuyo mensaje 'escribí la respuesta correcta' tiene ese id."""
+    url = f"{_base_url()}/rest/v1/respuestas_feedback?prompt_message_id=eq.{prompt_message_id}&select={_COLUMNAS_FEEDBACK}&limit=1"
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(url, headers=_headers())
+            if resp.status_code == 200:
+                filas = resp.json()
+                return filas[0] if filas else None
+    except Exception as e:
+        logger.error(f"Fallo buscando feedback por prompt: {e}")
+    return None
+
+
+async def obtener_feedback_por_respuesta(historial_message_id: int) -> dict | None:
+    """Fila de la respuesta del bot que Telegram identificó con ese id."""
+    url = f"{_base_url()}/rest/v1/respuestas_feedback?historial_message_id=eq.{historial_message_id}&select={_COLUMNAS_FEEDBACK}&limit=1"
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(url, headers=_headers())
+            if resp.status_code == 200:
+                filas = resp.json()
+                return filas[0] if filas else None
+    except Exception as e:
+        logger.error(f"Fallo buscando feedback por respuesta: {e}")
+    return None
+
+
+async def listar_feedback(
+    desde: datetime, columnas: str = _COLUMNAS_FEEDBACK, filtros: str = "", limite: int = 5000,
+) -> list[dict]:
+    """Filas de feedback desde `desde`, la más reciente primero. PostgREST
+    corta en 1000 filas por pedido, así que se pagina."""
+    filas: list[dict] = []
+    pagina = 1000
+    base = (
+        f"{_base_url()}/rest/v1/respuestas_feedback?select={columnas}"
+        f"&creado_en=gte.{_iso_url(desde)}{filtros}&order=creado_en.desc"
+    )
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        while len(filas) < limite:
+            resp = await client.get(
+                f"{base}&limit={min(pagina, limite - len(filas))}&offset={len(filas)}", headers=_headers(),
+            )
+            if resp.status_code != 200:
+                logger.error(f"Error listando feedback: HTTP {resp.status_code}: {resp.text}")
+                break
+            lote = resp.json()
+            filas.extend(lote)
+            if len(lote) < pagina:
+                break
+    return filas

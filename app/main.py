@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones, revision_externa, cercanias
+from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones, revision_externa, cercanias, feedback
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("airbnb_admin_bot")
@@ -25,6 +25,7 @@ app.add_middleware(
 app.include_router(admin.router)
 app.include_router(public.router)
 app.include_router(correcciones.router)
+app.include_router(feedback.router)
 app.include_router(revision_externa.router)
 
 
@@ -587,6 +588,7 @@ async def _procesar_correccion_admin(reply_to_message_id: int | None, telegram_i
         await supabase_client.guardar_correccion_admin(fila["id"], editado)
 
         tipo = await gemini_client.clasificar_correccion(borrador, editado)
+        await feedback.registrar_correccion_por_reply(reply_to_message_id, editado, tipo)
         property_id = fila.get("property_id")
         unit_id = fila.get("unit_id")
 
@@ -773,6 +775,8 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
                 else:
                     await telegram_client.responder_callback(callback["id"], f"Asignado a {nombre}")
                     await _generar_link_huesped(pendiente["chat_id"], property_id, None)
+        elif feedback.es_callback_de_feedback(cb_data):
+            await feedback.manejar_callback(callback)
         else:
             await telegram_client.responder_callback(callback["id"])
         return {"ok": True}
@@ -825,6 +829,9 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
     # flujo normal de pregunta/respuesta.
     reply_to = message.get("reply_to_message")
     if reply_to and reply_to.get("from", {}).get("is_bot"):
+        # Primero: ¿es la respuesta a "¿cómo debió ser la respuesta?" de un 👎?
+        if await feedback.manejar_reply(chat_id, reply_to.get("message_id"), texto_usuario):
+            return {"ok": True}
         manejado = await _procesar_correccion_admin(reply_to.get("message_id"), telegram_id, texto_usuario)
         if manejado:
             return {"ok": True}
@@ -965,6 +972,7 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
 
     contents = historial + [{"role": "user", "parts": [{"text": texto_usuario}]}]
 
+    respuesta_fallida = False  # True si no hubo respuesta real (no se califica)
     try:
         respuesta = await gemini_client.generar_respuesta(contents, system_instruction=system_prompt)
     except Exception as e:
@@ -976,6 +984,7 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
         # Nunca mandar un mensaje vacío a Telegram — ni por un fallo de
         # Gemini ni por una respuesta en blanco sin excepción de por medio.
         respuesta = "⚠️ Tuve un problema técnico generando la respuesta. Probá de nuevo en un momento."
+        respuesta_fallida = True
     elif contexto:
         state.cache_faq_set(clave_cache, respuesta)
 
@@ -1031,7 +1040,22 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
     for aviso in _revisar_reglas_respuesta(respuesta, tipo_consulta):
         mensaje_confianza += f"\n{aviso}"
 
-    await telegram_client.enviar_mensaje(chat_id, mensaje_confianza)
+    # Botones 👍/👎 para calificar la respuesta (sección Retroalimentación del
+    # panel). Si no se pudo registrar la fila (por ejemplo la tabla aún no
+    # existe) o Telegram rechaza los botones, el aviso sale igual, sin botones.
+    feedback_id = None
+    if not respuesta_fallida:
+        feedback_id = await feedback.registrar_respuesta(
+            telegram_id, chat_id, message_id_respuesta, property_id_mencionada, unit_id_mencionado,
+            texto_usuario, respuesta, nivel_confianza, tipo_consulta,
+        )
+    aviso_enviado = None
+    if feedback_id:
+        aviso_enviado = await telegram_client.enviar_mensaje_con_botones(
+            chat_id, mensaje_confianza, feedback.botones_calificacion(feedback_id),
+        )
+    if aviso_enviado is None:
+        await telegram_client.enviar_mensaje(chat_id, mensaje_confianza)
 
     try:
         await supabase_client.guardar_mensaje_historial(telegram_id, "user", texto_usuario, property_id_mencionada, unit_id_mencionado, tipo_consulta, sentimiento, nivel_confianza)
