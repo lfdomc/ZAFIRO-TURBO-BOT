@@ -940,21 +940,27 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
 
     # --- Mensaje de mercadeo: si la pregunta trae la palabra "mercadeo" (al
     # inicio, al final o en medio) y se identificó la propiedad, Sofía
-    # responde la pregunta normalmente y DESPUÉS agrega el texto del campo
-    # `mercadeo` de esa propiedad como extra de venta.
+    # responde la pregunta y teje en el mismo mensaje el texto del campo
+    # `mercadeo` de esa propiedad (un solo mensaje cálido, sin bloque pegado).
     if property_id_mencionada and "mercadeo" in _normalizar(texto_usuario).split():
         datos_merc = await supabase_client.obtener_property(property_id_mencionada)
         texto_merc = ((datos_merc or {}).get("mercadeo") or "").strip()
         if texto_merc:
             system_prompt += (
-                "\n\nINSTRUCCIÓN ESPECIAL (el mensaje trae la palabra 'mercadeo'): primero respondé la "
-                "pregunta del mensaje normalmente, con las reglas de siempre y solo con datos del contexto "
-                "(no tomes la palabra 'mercadeo' como parte de la pregunta). El admin suele escribirlo como una orden corta, por ejemplo 'mercadeo casa Praia 43 pregunta que si tiene piscina': eso significa que el huésped preguntó si la unidad tiene piscina, así que respondé justo eso. Después, separado por una "
-                "línea en blanco, agregá un extra de mercadeo para el huésped basado en este texto de la "
-                "propiedad, usando sus mismas ideas y palabras: no inventes datos, no agregues cantidad de "
-                "habitaciones ni capacidades, y omití las frases que repitan lo que ya dijiste en la "
-                "respuesta. Si ya saludaste arriba, no repitas el saludo. Cerrá con la firma que trae el "
-                "texto, una sola vez.\n\nTexto de mercadeo de la propiedad:\n" + texto_merc
+                "\n\nINSTRUCCIÓN ESPECIAL (el mensaje trae la palabra 'mercadeo'): quien escribe es el equipo y "
+                "quiere una respuesta que atienda la consulta del huésped Y a la vez venda la propiedad. "
+                "El admin suele escribirlo como una orden corta, por ejemplo 'mercadeo casa Praia 43 pregunta que si "
+                "tiene piscina': eso significa que el huésped preguntó si la unidad tiene piscina, así que respondé justo eso "
+                "(no tomes la palabra 'mercadeo' como parte de la pregunta). Armá UN solo mensaje fluido, sin bloques separados: "
+                "1) saludá una sola vez con calidez; 2) contestá primero la pregunta concreta con las reglas de siempre y solo con datos "
+                "del contexto, en positivo (por ejemplo, si aceptan mascotas, decí que con gusto las reciben y después mencioná el cargo); "
+                "3) tejé en el mismo mensaje el mercadeo de la propiedad usando las ideas y palabras del texto de abajo, con adjetivos y "
+                "beneficios (acogedora, cómoda, para que se sientan como en casa) en lugar de listar características, y ofrecé un extra concreto "
+                "si aplica (Beach Club, concierge, carrito de golf, chef). No inventes datos, no agregues cantidad de habitaciones ni "
+                "capacidades salvo que la pregunta sea justo sobre eso, y omití lo que repita lo que ya dijiste. "
+                "Cerrá con calidez y sin presionar: nunca uses frases como 'concretar tu reserva' o 'ayudarte a cerrarla'; usá algo como "
+                "'Será un placer recibirlos. Quedo a tus órdenes por cualquier consulta.' y firmá con la firma que trae el texto, una sola vez."
+                "\n\nTexto de mercadeo de la propiedad:\n" + texto_merc
             )
 
     contents = historial + [{"role": "user", "parts": [{"text": texto_usuario}]}]
