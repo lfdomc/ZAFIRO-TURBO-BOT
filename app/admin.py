@@ -298,6 +298,42 @@ async def importar_propiedades(datos: dict, x_admin_key: str | None = Header(def
     return {"ok": True, "mensaje": "Importación iniciada en segundo plano."}
 
 
+async def _correr_reindexacion(filas: list[dict]):
+    """Regenera los fragmentos de búsqueda de cada propiedad a partir de lo
+    que YA está en Supabase (no importa ningún JSON). Sirve cuando los datos
+    se corrigieron directo en la base y Sofía todavía responde con el viejo."""
+    state.iniciar_importacion(len(filas))
+    try:
+        for fila in filas:
+            prop = fila.get("datos") or {}
+            if not prop.get("id") or not prop.get("name"):
+                logger.warning(f"Reindexación: se omite {fila.get('id')} (datos sin id o name).")
+                state.avanzar_importacion(fila.get("nombre") or fila.get("id") or "")
+                continue
+            await property_service.guardar_y_reindexar_property(prop, origen="reindexar")
+            state.avanzar_importacion(prop.get("name", prop.get("id", "")))
+        state.finalizar_importacion(error=None)
+        await _disparar_redeploy_sitio()
+    except Exception as e:
+        logger.error(f"Error en reindexación: {e}")
+        state.finalizar_importacion(error=str(e))
+
+
+@router.post("/admin/reindexar")
+async def reindexar_propiedades(x_admin_key: str | None = Header(default=None)):
+    """Reindexa TODAS las propiedades desde lo que hay en Supabase. Usa el
+    mismo indicador de progreso que /admin/importar (consultar
+    /admin/importar/estado)."""
+    _verificar_admin_key(x_admin_key)
+    if state.obtener_estado_importacion()["corriendo"]:
+        raise HTTPException(status_code=409, detail="Ya hay una importación o reindexación en curso.")
+    filas = await supabase_client.listar_propiedades_con_datos()
+    if not filas:
+        raise HTTPException(status_code=500, detail="No se pudieron leer las propiedades de Supabase.")
+    asyncio.create_task(_correr_reindexacion(filas))
+    return {"ok": True, "total": len(filas), "mensaje": "Reindexación iniciada en segundo plano."}
+
+
 def _rango_a_fechas(rango: str) -> tuple[datetime, datetime, str]:
     """Traduce el filtro de período del Dashboard en vivo (mes actual /
     3 meses / semestral / año) a un rango [desde, hasta) concreto. El
