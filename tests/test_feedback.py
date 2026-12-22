@@ -293,3 +293,18 @@ def test_guardar_en_ficha_rechaza_lo_que_no_tiene_destino_o_respuesta(monkeypatc
     with pytest.raises(HTTPException) as e:
         asyncio.run(feedback.guardar_en_ficha(1, None, "k"))
     assert e.value.status_code == 400 and detalle in e.value.detail
+
+
+def test_borrar_feedback_borra_y_responde_404_si_no_existe(monkeypatch):
+    monkeypatch.setattr(feedback, "_verificar_admin_key", lambda k: None)
+    borrados = []
+
+    async def eliminar(i):
+        borrados.append(i)
+        return i == 7
+
+    monkeypatch.setattr(supabase_client, "eliminar_feedback", eliminar)
+    assert asyncio.run(feedback.borrar_feedback(7, "k")) == {"ok": True}
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(feedback.borrar_feedback(8, "k"))
+    assert e.value.status_code == 404 and borrados == [7, 8]

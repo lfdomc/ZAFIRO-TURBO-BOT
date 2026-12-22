@@ -1328,6 +1328,23 @@ async def actualizar_feedback(feedback_id: int, campos: dict, solo_sin_calificar
     return False
 
 
+async def eliminar_feedback(feedback_id: int) -> bool:
+    """Borra una fila de feedback (pruebas o respuestas que no se van a trabajar).
+    Devuelve True si existía y se borró."""
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.delete(
+                f"{_base_url()}/rest/v1/respuestas_feedback?id=eq.{int(feedback_id)}",
+                headers={**_headers(), "Prefer": "return=representation"},
+            )
+            if resp.status_code == 200:
+                return bool(resp.json())
+            logger.error(f"Error borrando feedback {feedback_id}: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo borrando feedback {feedback_id}: {e}")
+    return False
+
+
 async def obtener_feedback(feedback_id: int) -> dict | None:
     url = f"{_base_url()}/rest/v1/respuestas_feedback?id=eq.{feedback_id}&select={_COLUMNAS_FEEDBACK}&limit=1"
     async with httpx.AsyncClient(timeout=15.0) as client:

@@ -312,6 +312,16 @@ async def marcar_revisada(feedback_id: int, x_admin_key: str | None = Header(def
     return {"ok": True}
 
 
+@router.delete("/feedback/{feedback_id}")
+async def borrar_feedback(feedback_id: int, x_admin_key: str | None = Header(default=None)):
+    """Borra la respuesta calificada (pruebas, o algo que no se va a trabajar). No toca
+    ninguna ficha: si ya se guardó en la ficha, ese dato se queda ahí."""
+    _verificar_admin_key(x_admin_key)
+    if not await supabase_client.eliminar_feedback(feedback_id):
+        raise HTTPException(status_code=404, detail="Respuesta no encontrada.")
+    return {"ok": True}
+
+
 @router.post("/feedback/{feedback_id}/guardar-en-ficha")
 async def guardar_en_ficha(feedback_id: int, payload: dict | None = None, x_admin_key: str | None = Header(default=None)):
     """Guarda la respuesta correcta en la ficha de la casa, por el mismo camino
