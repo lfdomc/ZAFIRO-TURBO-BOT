@@ -6,7 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import Response
 
 from app.config import settings
-from app import supabase_client, property_service, state, fuente_externa, completitud, email_client, graficos_informe, cercanias, airbnb_vacios
+from app import supabase_client, property_service, state, fuente_externa, completitud, email_client, graficos_informe, cercanias, airbnb_vacios, revision_auto
 
 logger = logging.getLogger("admin")
 router = APIRouter()
@@ -24,7 +24,12 @@ async def _disparar_redeploy_sitio():
     llama para que el sitio se regenere solo (trae el JSON fresco desde
     /export/propiedades.json). Un fallo acá no debe tumbar la
     respuesta al panel Admin — el guardado en Supabase ya es válido
-    igual, el redeploy es un paso aparte."""
+    igual, el redeploy es un paso aparte.
+
+    También es la señal común de "cambió el contenido" (todos los guardados y
+    reindexaciones la llaman), así que acá se agenda la revisión automática de
+    lo que estaba "por revisar": quizá la información nueva ya lo contesta."""
+    revision_auto.programar()
     if not settings.VERCEL_DEPLOY_HOOK_URL:
         return
     try:
@@ -367,12 +372,18 @@ async def informe_mensual(
     _verificar_admin_key(x_admin_key)
     if rango:
         desde_dt, hasta_dt, etiqueta = _rango_a_fechas(rango)
-        return await supabase_client.generar_informe_periodo(desde_dt, hasta_dt, etiqueta)
-    if anio is None or mes is None:
-        raise HTTPException(status_code=400, detail="Especificá 'anio' y 'mes', o 'rango'.")
-    if not (1 <= mes <= 12):
-        raise HTTPException(status_code=400, detail="mes debe estar entre 1 y 12")
-    return await supabase_client.generar_informe_mensual(anio, mes)
+        informe = await supabase_client.generar_informe_periodo(desde_dt, hasta_dt, etiqueta)
+    else:
+        if anio is None or mes is None:
+            raise HTTPException(status_code=400, detail="Especificá 'anio' y 'mes', o 'rango'.")
+        if not (1 <= mes <= 12):
+            raise HTTPException(status_code=400, detail="mes debe estar entre 1 y 12")
+        informe = await supabase_client.generar_informe_mensual(anio, mes)
+    # Si hay consultas que nunca se revisaron contra la información actual, se
+    # revisan en segundo plano; la próxima vez que se abra el Dashboard ya salen filtradas.
+    if (informe.get("revision_auto") or {}).get("sin_revisar"):
+        revision_auto.programar(2)
+    return informe
 
 
 NOMBRES_MES = [
@@ -736,7 +747,8 @@ def _formatear_informe_html(informe: dict) -> str:
 
       {_seccion(f'''
       <h3><span style="color:#d97706;">●</span><span style="color:#dc2626;">●</span> Por revisar — confianza media o baja</h3>
-      <p style="color:#94a3b8;font-size:12px;">Contexto real de la pregunta para poder revisar la conversación y ver si falta completar información en esa unidad.</p>
+      <p style="color:#94a3b8;font-size:12px;">Contexto real de la pregunta para poder revisar la conversación y ver si falta completar información en esa unidad.
+      {f"Ya se quitaron {informe['revision_auto']['resueltas']} que la información actual contesta." if (informe.get('revision_auto') or {}).get('resueltas') else ""}</p>
       {_lista_ejemplos(informe.get('ejemplos_por_revisar', []), mostrar_confianza=True)}
       ''')}
 

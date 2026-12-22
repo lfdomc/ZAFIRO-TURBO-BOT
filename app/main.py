@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones, revision_externa, cercanias, feedback
+from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones, revision_externa, cercanias, feedback, revision_auto
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("airbnb_admin_bot")
@@ -26,6 +26,7 @@ app.include_router(admin.router)
 app.include_router(public.router)
 app.include_router(correcciones.router)
 app.include_router(feedback.router)
+app.include_router(revision_auto.router)
 app.include_router(revision_externa.router)
 
 
@@ -169,6 +170,11 @@ async def _detectar_property_y_unidad(texto_usuario: str) -> tuple[str | None, s
         return None, None, nombres_ambiguos
 
     return None, None, []
+
+
+# La revisión automática de "por revisar" identifica la casa de cada pregunta vieja con
+# exactamente el mismo detector que usa el bot en vivo.
+revision_auto.registrar_detector(_detectar_property_y_unidad)
 
 
 async def _propiedades_mas_cercanas(texto_usuario: str, maximo: int = 2) -> list[dict]:

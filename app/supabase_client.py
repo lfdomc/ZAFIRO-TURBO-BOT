@@ -293,6 +293,13 @@ async def generar_informe_mensual(anio: int, mes: int) -> dict:
     return informe
 
 
+# Tipos de consulta cuya duda puede quedar contestada solo con cargar información
+# (precio, horario, ubicación, reglas). Los demás (mantenimiento, limpieza, queja,
+# requiere_aprobacion, emergencia...) son situaciones, no datos faltantes: nunca se
+# dan por resueltas automáticamente.
+TIPOS_REVISABLES_AUTO = ("informativa", "administrativo", "otro")
+
+
 async def generar_informe_periodo(desde_dt: datetime, hasta_dt: datetime, etiqueta_periodo: str | None = None) -> dict:
     """Versión genérica de generar_informe_mensual para un rango
     [desde_dt, hasta_dt) arbitrario — un mes calendario puntual o un
@@ -318,12 +325,14 @@ async def generar_informe_periodo(desde_dt: datetime, hasta_dt: datetime, etique
         "confianza_baja_por_propiedad": {}, "sentimiento_negativo_por_propiedad": {},
         "confianza_baja_por_unidad": {}, "sentimiento_negativo_por_unidad": {},
         "ejemplos_por_revisar": [], "ejemplos_sentimiento_negativo": [], "rendimiento_por_unidad": [],
+        "ejemplos_resueltos_auto": [], "revision_auto": {"resueltas": 0, "sin_revisar": 0},
     }
 
     url = (
         f"{_base_url()}/rest/v1/historial_archivo"
         f"?creado_en=gte.{desde}&creado_en=lt.{hasta}&role=eq.user"
-        f"&select=property_id,unit_id,tipo_consulta,sentimiento,confianza,contenido,creado_en"
+        f"&select=id,property_id,unit_id,tipo_consulta,sentimiento,confianza,contenido,creado_en"
+        f"&order=creado_en.desc"
     )
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.get(url, headers=_headers())
@@ -340,6 +349,16 @@ async def generar_informe_periodo(desde_dt: datetime, hasta_dt: datetime, etique
     confianza_baja_por_propiedad, sentimiento_negativo_por_propiedad = {}, {}
     confianza_baja_por_unidad, sentimiento_negativo_por_unidad, por_unidad = {}, {}, {}
     ejemplos_por_revisar, ejemplos_sentimiento_negativo = [], []
+    ejemplos_resueltos_auto = []
+    resueltas_auto = sin_revisar = 0
+    # Revisión automática: qué consultas de "por revisar" la información actual
+    # ya contesta (ver app/revision_auto.py). Si la tabla aún no existe, queda
+    # vacío y la lista se comporta como antes.
+    ids_revisables = [
+        f["id"] for f in filas
+        if f.get("confianza") in ("media", "baja") and f.get("tipo_consulta") in TIPOS_REVISABLES_AUTO and f.get("id") is not None
+    ]
+    estados_revision = await listar_estados_revision(ids_revisables)
     unidades_datos: dict[tuple, dict] = {}
     for f in filas:
         t = f.get("tipo_consulta") or "sin_clasificar"
@@ -365,11 +384,26 @@ async def generar_informe_periodo(desde_dt: datetime, hasta_dt: datetime, etique
         # "Por revisar": confianza media O baja — más contexto (fecha, tipo
         # y el mensaje real) para poder ir a la conversación y ver si hace
         # falta completar información (ver también vacios_informacion).
-        if c in ("media", "baja") and len(ejemplos_por_revisar) < 25:
-            ejemplos_por_revisar.append({
-                "propiedad": etiqueta_u, "tipo": t, "confianza": c, "fecha": fecha,
-                "mensaje": (f.get("contenido") or "")[:220],
-            })
+        if c in ("media", "baja"):
+            estado_rev = estados_revision.get(f.get("id"))
+            if estado_rev and estado_rev.get("resultado") == "resuelta":
+                resueltas_auto += 1
+                if len(ejemplos_resueltos_auto) < 25:
+                    ejemplos_resueltos_auto.append({
+                        "id": f.get("id"), "propiedad": etiqueta_u, "tipo": t, "fecha": fecha,
+                        "mensaje": (f.get("contenido") or "")[:220],
+                        "evidencia": estado_rev.get("evidencia"),
+                        "revisado_en": estado_rev.get("revisado_en"),
+                    })
+            else:
+                if t in TIPOS_REVISABLES_AUTO and not estado_rev:
+                    sin_revisar += 1
+                if len(ejemplos_por_revisar) < 25:
+                    ejemplos_por_revisar.append({
+                        "id": f.get("id"), "propiedad": etiqueta_u, "tipo": t, "confianza": c, "fecha": fecha,
+                        "mensaje": (f.get("contenido") or "")[:220],
+                        "estado_revision": (estado_rev or {}).get("resultado"),
+                    })
         if s == "negativo":
             sentimiento_negativo_por_propiedad[nombre_prop] = sentimiento_negativo_por_propiedad.get(nombre_prop, 0) + 1
             sentimiento_negativo_por_unidad[etiqueta_u] = sentimiento_negativo_por_unidad.get(etiqueta_u, 0) + 1
@@ -416,6 +450,8 @@ async def generar_informe_periodo(desde_dt: datetime, hasta_dt: datetime, etique
         "confianza_baja_por_unidad": confianza_baja_por_unidad,
         "sentimiento_negativo_por_unidad": sentimiento_negativo_por_unidad,
         "ejemplos_por_revisar": ejemplos_por_revisar,
+        "ejemplos_resueltos_auto": ejemplos_resueltos_auto,
+        "revision_auto": {"resueltas": resueltas_auto, "sin_revisar": sin_revisar},
         "ejemplos_sentimiento_negativo": ejemplos_sentimiento_negativo,
         "rendimiento_por_unidad": rendimiento_por_unidad,
     }
@@ -1354,3 +1390,101 @@ async def listar_feedback(
             if len(lote) < pagina:
                 break
     return filas
+
+
+
+# ------------------------------------------------------------
+# Revisión automática de "por revisar" (tabla consultas_revision_auto) — ver
+# app/revision_auto.py. Todo es mejor esfuerzo: si la tabla no existe todavía,
+# las lecturas devuelven vacío y las escrituras solo registran el error.
+# ------------------------------------------------------------
+
+def _parsear_fecha(texto: str | None) -> datetime | None:
+    if not texto:
+        return None
+    try:
+        return datetime.fromisoformat(texto.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+async def listar_estados_revision(historial_ids: list[int]) -> dict[int, dict]:
+    estados: dict[int, dict] = {}
+    if not historial_ids:
+        return estados
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for i in range(0, len(historial_ids), 100):
+                lote = ",".join(str(x) for x in historial_ids[i:i + 100])
+                resp = await client.get(
+                    f"{_base_url()}/rest/v1/consultas_revision_auto?historial_id=in.({lote})"
+                    f"&select=historial_id,resultado,property_id,evidencia,revisado_en,fijada",
+                    headers=_headers(),
+                )
+                if resp.status_code != 200:
+                    logger.warning(f"No se pudieron leer los estados de revisión automática: HTTP {resp.status_code}: {resp.text}")
+                    return estados
+                for fila in resp.json():
+                    estados[fila["historial_id"]] = fila
+    except Exception as e:
+        logger.warning(f"Fallo leyendo estados de revisión automática: {e}")
+    return estados
+
+
+async def guardar_estado_revision(
+    historial_id: int, resultado: str, property_id: str | None, evidencia: str | None, fijada: bool = False,
+) -> bool:
+    payload = {
+        "historial_id": historial_id, "resultado": resultado, "property_id": property_id,
+        "evidencia": (evidencia or None) and evidencia[:400], "fijada": fijada,
+        "revisado_en": _iso_url(datetime.now(timezone.utc)),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{_base_url()}/rest/v1/consultas_revision_auto?on_conflict=historial_id", json=payload,
+                headers={**_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+            )
+            if resp.status_code in (200, 201, 204):
+                return True
+            logger.error(f"Error guardando estado de revisión {historial_id}: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo guardando estado de revisión {historial_id}: {e}")
+    return False
+
+
+async def listar_consultas_para_revision(desde: datetime, limite: int = 200) -> list[dict]:
+    """Consultas de confianza media/baja de tipos revisables, la más reciente primero."""
+    tipos = ",".join(TIPOS_REVISABLES_AUTO)
+    url = (
+        f"{_base_url()}/rest/v1/historial_archivo?role=eq.user&confianza=in.(media,baja)"
+        f"&tipo_consulta=in.({tipos})&creado_en=gte.{_iso_url(desde)}"
+        f"&select=id,property_id,unit_id,tipo_consulta,contenido,creado_en&order=creado_en.desc&limit={limite}"
+    )
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.get(url, headers=_headers())
+        if resp.status_code == 200:
+            return resp.json()
+        logger.error(f"Error listando consultas para revisión: HTTP {resp.status_code}: {resp.text}")
+        return []
+
+
+async def ultimas_modificaciones() -> tuple[dict[str, datetime], datetime | None]:
+    """(última modificación por propiedad, última modificación de la configuración
+    general). Sirve para saber si una consulta ya revisada merece otra revisión."""
+    por_propiedad: dict[str, datetime] = {}
+    general: datetime | None = None
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.get(f"{_base_url()}/rest/v1/properties?select=id,actualizado_en", headers=_headers())
+        if resp.status_code == 200:
+            for f in resp.json():
+                dt = _parsear_fecha(f.get("actualizado_en"))
+                if dt:
+                    por_propiedad[f["id"]] = dt
+        resp = await client.get(
+            f"{_base_url()}/rest/v1/configuracion_general?select=actualizado_en&order=actualizado_en.desc&limit=1",
+            headers=_headers(),
+        )
+        if resp.status_code == 200 and resp.json():
+            general = _parsear_fecha(resp.json()[0].get("actualizado_en"))
+    return por_propiedad, general
