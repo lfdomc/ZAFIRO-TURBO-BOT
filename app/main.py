@@ -244,40 +244,6 @@ async def _pedir_propiedad_con_botones(chat_id: int, prefijo: str, texto_base: s
     await telegram_client.enviar_mensaje_con_botones(chat_id, f"{texto_base} ¿Es alguna de estas?", botones)
 
 
-async def _generar_link_huesped(chat_id: int, property_id: str, unit_id: str | None) -> None:
-    """Prioridad: 1) la guía propia de ESA unidad (ej.
-    auditoria.zafiropm.com por unidad — la más específica posible),
-    2) la guía de la propiedad completa (link_guia_publica, para
-    propiedades de una sola unidad), 3) link temporal propio, acotado
-    a esa unidad si se detectó."""
-    datos_prop = await supabase_client.obtener_property(property_id)
-    campos_prop = (datos_prop or {}).get("camposPersonalizados") or {}
-
-    link_guia_unidad = None
-    if unit_id and datos_prop:
-        unidad_match = next((u for u in datos_prop.get("units", []) if u.get("id") == unit_id), None)
-        if unidad_match:
-            link_guia_unidad = (unidad_match.get("guiaDigital") or {}).get("url")
-
-    link_guia_existente = link_guia_unidad or campos_prop.get("link_guia_publica")
-
-    if link_guia_existente:
-        await telegram_client.enviar_mensaje(
-            chat_id,
-            "Si tenés cualquier otra consulta sobre la casa, acá tenés toda la información a mano: "
-            f"{link_guia_existente} 😊"
-        )
-    elif settings.SITE_BASE_URL:
-        token = await supabase_client.crear_acceso_temporal(property_id, settings.ACCESO_TEMPORAL_HORAS, unit_id)
-        if token:
-            link = f"{settings.SITE_BASE_URL}/consulta?token={token}"
-            await telegram_client.enviar_mensaje(
-                chat_id,
-                "Si tenés cualquier otra consulta sobre la casa, acá tenés toda la información a mano "
-                f"(el link queda activo por {settings.ACCESO_TEMPORAL_HORAS}h): {link} 😊"
-            )
-
-
 SYSTEM_PROMPT_ADMIN = (
     "Eres Sofía, la asistente virtual de reservas y atención de Zafiro Property "
     "Management, una empresa de alquileres vacacionales en Costa Rica. Le ayudás "
@@ -793,7 +759,6 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
                     )
                 else:
                     await telegram_client.responder_callback(callback["id"], f"Asignado a {nombre}")
-                    await _generar_link_huesped(pendiente["chat_id"], property_id, None)
         elif feedback.es_callback_de_feedback(cb_data):
             await feedback.manejar_callback(callback)
         else:
@@ -1100,29 +1065,6 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
     # puntual — el mismo error que ya corregimos a nivel de propiedad,
     # aplicado ahora a nivel de unidad.
     unit_id_efectivo = unit_id_mencionado
-
-    # --- Link para el huésped (si la pregunta fue de check-in/acceso) ---
-    try:
-        if fragmentos and fragmentos[0].get("categoria") == "check_in":
-            if property_id_mencionada:
-                datos_prop_chequeo = await supabase_client.obtener_property(property_id_mencionada)
-                unidades_prop = (datos_prop_chequeo or {}).get("units", [])
-                if len(unidades_prop) > 1 and not unit_id_efectivo:
-                    await telegram_client.enviar_mensaje(
-                        chat_id,
-                        "Esta propiedad tiene varias unidades — decime cuál casa/apartamento puntual es "
-                        "(por nombre o número) para poder generarte el link correcto, sin exponer las demás."
-                    )
-                else:
-                    await _generar_link_huesped(chat_id, property_id_mencionada, unit_id_efectivo)
-            else:
-                await _pedir_propiedad_con_botones(
-                    chat_id, "epl",
-                    "No reconocí con certeza de qué propiedad es esta consulta.",
-                    texto_usuario, {"detalle": texto_usuario, "telegram_id": telegram_id},
-                )
-    except Exception as e:
-        logger.error(f"Fallo generando el link para el huésped: {e}")
 
     # --- Detección de reportes de mantenimiento/limpieza ---
     try:
