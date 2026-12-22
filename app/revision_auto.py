@@ -39,7 +39,7 @@ router = APIRouter()
 
 DIAS_ATRAS = 90
 MAX_POR_CORRIDA = 40
-FRAGMENTOS_POR_BUSQUEDA = 8
+FRAGMENTOS_POR_BUSQUEDA = 12
 PREFIJO_VACIO = "[Resuelta automáticamente] "
 ESPERA_ENTRE_ITEMS = 0.2
 
@@ -61,6 +61,10 @@ SYSTEM_JUEZ = (
     "Reglas:\n"
     "- contesta=true SOLO si el dato pedido aparece escrito en la información: un precio, un horario, un sí/no explícito, "
     "una ubicación, una regla.\n"
+    "- Si la pregunta pide una descripción o información general de la propiedad y la información incluye un texto de "
+    "descripción o de mercadeo de esa propiedad, contesta=true y la evidencia es una frase de ese texto.\n"
+    "- Una pregunta y un dato cuentan como el mismo tema aunque estén escritos distinto (por ejemplo 'velocidad de internet' "
+    "y 'velocidad internet : 400 mbps simétricos' o 'WiFi').\n"
     "- Si la información solo trata el tema en general, si el dato está incompleto, si hay que suponer o inferir, o si la "
     "respuesta depende de una aprobación o de la disponibilidad del momento, contesta=false.\n"
     "- Si la pregunta no es una consulta de información (es un reclamo, un pedido de reparación o una frase suelta), contesta=false.\n"
@@ -83,8 +87,9 @@ def parsear_veredicto(respuesta: str) -> tuple[bool, str]:
     """(contesta, evidencia) a partir de lo que devolvió el juez. Cualquier
     cosa rara cuenta como 'no contesta'."""
     try:
-        limpio = respuesta.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        datos = json.loads(limpio)
+        # Gemini a veces envuelve el JSON en texto o en un bloque de código: se toma el primer {...}.
+        coincidencia = re.search(r"\{.*\}", respuesta, flags=re.DOTALL)
+        datos = json.loads(coincidencia.group(0) if coincidencia else "")
         contesta = datos.get("contesta")
         if isinstance(contesta, str):
             contesta = contesta.strip().lower() == "true"
@@ -183,8 +188,10 @@ def obtener_estado() -> dict:
     return dict(_estado)
 
 
-async def correr() -> dict:
-    """Revisa lo que cambió desde la última revisión. Una sola corrida a la vez."""
+async def correr(forzar: bool = False) -> dict:
+    """Revisa lo que cambió desde la última revisión. Una sola corrida a la vez.
+    forzar=True (botón 'Revisar ahora') vuelve a evaluar también lo que quedó pendiente
+    aunque nada haya cambiado; lo resuelto y lo reabierto a mano nunca se toca."""
     global _repetir
     if _estado["corriendo"]:
         _repetir = True  # algo cambió mientras corría: una pasada más al terminar
@@ -196,11 +203,11 @@ async def correr() -> dict:
 
         filas = await supabase_client.listar_consultas_para_revision(ahora - timedelta(days=DIAS_ATRAS))
         estados = await supabase_client.listar_estados_revision([f["id"] for f in filas])
-        consultas = [f for f in filas if necesita_revision(estados.get(f["id"]), ultimas, general)][:MAX_POR_CORRIDA]
+        consultas = [f for f in filas if _consulta_por_revisar(estados.get(f["id"]), ultimas, general, forzar)][:MAX_POR_CORRIDA]
 
         vacios = [
             v for v in await supabase_client.listar_vacios_informacion(solo_abiertos=True)
-            if v.get("property_id") and _vacio_por_revisar(v, ultimas, general)
+            if v.get("property_id") and (forzar or _vacio_por_revisar(v, ultimas, general))
         ][:MAX_POR_CORRIDA]
 
         _estado["total"] = len(consultas) + len(vacios)
@@ -242,6 +249,12 @@ async def correr() -> dict:
         _repetir = False
         programar(5)
     return obtener_estado()
+
+
+def _consulta_por_revisar(estado: dict | None, ultimas: dict, general: datetime | None, forzar: bool) -> bool:
+    if forzar and estado is not None and not estado.get("fijada") and estado.get("resultado") != "resuelta":
+        return True
+    return necesita_revision(estado, ultimas, general)
 
 
 def _vacio_por_revisar(vacio: dict, ultimas: dict[str, datetime], general: datetime | None) -> bool:
@@ -289,7 +302,7 @@ async def iniciar(x_admin_key: str | None = Header(default=None)):
     _verificar(x_admin_key)
     if _estado["corriendo"]:
         raise HTTPException(status_code=409, detail="Ya hay una revisión en curso.")
-    asyncio.get_running_loop().create_task(correr())
+    asyncio.get_running_loop().create_task(correr(forzar=True))
     return {**obtener_estado(), "corriendo": True}
 
 
@@ -312,4 +325,40 @@ async def reabrir(historial_id: int, x_admin_key: str | None = Header(default=No
         historial_id, "pendiente", previo.get("property_id"), None, fijada=True,
     ):
         raise HTTPException(status_code=500, detail="No se pudo reabrir la consulta.")
+    return {"ok": True}
+
+
+@router.post("/admin/revision-auto/{historial_id}/responder")
+async def responder(historial_id: int, payload: dict, x_admin_key: str | None = Header(default=None)):
+    """Contesta desde el Dashboard una pregunta 'por revisar': la respuesta se guarda
+    en la ficha de la casa por el mismo camino que el panel de Vacíos de información
+    (queda en 'Preguntas de huéspedes ya resueltas', se reindexa y Sofía ya la usa) y
+    la pregunta sale de la lista. Si la casa no se había identificado, se manda property_id."""
+    _verificar(x_admin_key)
+    respuesta = (payload.get("respuesta") or "").strip()
+    if not respuesta:
+        raise HTTPException(status_code=400, detail="Falta 'respuesta'.")
+    fila = await supabase_client.obtener_consulta_historial(historial_id)
+    if not fila:
+        raise HTTPException(status_code=404, detail="Consulta no encontrada.")
+    property_id = (payload.get("property_id") or fila.get("property_id") or "").strip() or None
+    if not property_id:
+        raise HTTPException(status_code=400, detail="Elegí la casa a la que corresponde la pregunta.")
+    unit_id = fila.get("unit_id") if property_id == fila.get("property_id") else None
+    pregunta = (fila.get("contenido") or "").strip()[:500]
+
+    await supabase_client.registrar_vacio_informacion(property_id, unit_id, pregunta)
+    vacio = next(
+        (v for v in await supabase_client.listar_vacios_informacion(solo_abiertos=True)
+         if v.get("property_id") == property_id and v.get("unit_id") == unit_id
+         and (v.get("pregunta") or "").strip() == pregunta),
+        None,
+    )
+    if not vacio:
+        raise HTTPException(status_code=500, detail="No se pudo preparar la pregunta para guardarla en la ficha.")
+
+    from app import admin  # import tardío: admin importa este módulo
+    await admin.responder_vacio_informacion(vacio["id"], {"respuesta": respuesta}, x_admin_key)
+    if not await supabase_client.guardar_estado_revision(historial_id, "resuelta", property_id, respuesta):
+        logger.warning(f"Respuesta guardada en la ficha, pero no se pudo marcar la consulta {historial_id} como resuelta.")
     return {"ok": True}

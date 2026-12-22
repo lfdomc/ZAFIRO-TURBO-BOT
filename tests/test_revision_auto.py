@@ -398,3 +398,71 @@ def test_el_tope_de_25_cuenta_solo_las_pendientes(monkeypatch):
     _parchar_informe(monkeypatch, filas, estados)
     inf = asyncio.run(supabase_client.generar_informe_periodo(AHORA - timedelta(days=30), AHORA, "mes"))
     assert len(inf["ejemplos_por_revisar"]) == 25 and inf["revision_auto"]["resueltas"] == 5
+
+
+# ------------------------------------------- ajustes tras la primera corrida real
+
+def test_veredicto_con_texto_alrededor_del_json():
+    crudo = 'Claro, aquí está:\n```json\n{"contesta": true, "evidencia": "velocidad internet : 400 mbps simétricos"}\n```\nListo.'
+    assert revision_auto.parsear_veredicto(crudo) == (True, "velocidad internet : 400 mbps simétricos")
+
+
+def test_revisar_ahora_vuelve_a_evaluar_lo_pendiente_pero_no_lo_resuelto_ni_lo_fijado(monkeypatch):
+    consultas = [{"id": i, "property_id": "praia", "contenido": f"q{i}"} for i in (1, 2, 3)]
+    estados = {
+        1: {"resultado": "pendiente", "property_id": "praia", "revisado_en": DESPUES},
+        2: {"resultado": "resuelta", "property_id": "praia", "revisado_en": DESPUES},
+        3: {"resultado": "pendiente", "property_id": "praia", "revisado_en": DESPUES, "fijada": True},
+    }
+    _, _, evaluadas = _parchar_correr(monkeypatch, consultas, estados, ultimas={"praia": AHORA - timedelta(days=9)},
+                                      resultados={"q1": _res("resuelta", "e", pid="praia")})
+    asyncio.run(revision_auto.correr())
+    assert evaluadas == []  # sin forzar y sin cambios: nada
+    asyncio.run(revision_auto.correr(forzar=True))
+    assert evaluadas == ["q1"]
+
+
+def test_responder_guarda_en_la_ficha_y_marca_la_consulta_resuelta(monkeypatch):
+    from app import admin
+    monkeypatch.setattr(revision_auto, "_verificar", lambda k: None)
+    llamadas = {}
+
+    async def fila(i):
+        return {"id": i, "property_id": None, "unit_id": None, "contenido": "¿Hay gimnasio?"}
+
+    async def registrar(pid, uid, pregunta):
+        llamadas["vacio"] = (pid, uid, pregunta)
+
+    async def abiertos(solo_abiertos=True):
+        return [{"id": "v9", "property_id": "praia", "unit_id": None, "pregunta": "¿Hay gimnasio?"}]
+
+    async def responder_vacio(vacio_id, payload, key):
+        llamadas["ficha"] = (vacio_id, payload["respuesta"])
+
+    async def guardar(historial_id, resultado, property_id, evidencia, fijada=False):
+        llamadas["estado"] = (historial_id, resultado, property_id, evidencia)
+        return True
+
+    monkeypatch.setattr(supabase_client, "obtener_consulta_historial", fila)
+    monkeypatch.setattr(supabase_client, "registrar_vacio_informacion", registrar)
+    monkeypatch.setattr(supabase_client, "listar_vacios_informacion", abiertos)
+    monkeypatch.setattr(supabase_client, "guardar_estado_revision", guardar)
+    monkeypatch.setattr(admin, "responder_vacio_informacion", responder_vacio)
+
+    assert asyncio.run(revision_auto.responder(5, {"respuesta": "Sí, en la casa club.", "property_id": "praia"}, "k")) == {"ok": True}
+    assert llamadas["vacio"] == ("praia", None, "¿Hay gimnasio?")
+    assert llamadas["ficha"] == ("v9", "Sí, en la casa club.")
+    assert llamadas["estado"] == (5, "resuelta", "praia", "Sí, en la casa club.")
+
+
+def test_responder_exige_respuesta_y_casa(monkeypatch):
+    monkeypatch.setattr(revision_auto, "_verificar", lambda k: None)
+
+    async def fila(i):
+        return {"id": i, "property_id": None, "unit_id": None, "contenido": "x"}
+
+    monkeypatch.setattr(supabase_client, "obtener_consulta_historial", fila)
+    for payload in ({"respuesta": "  "}, {"respuesta": "algo"}):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(revision_auto.responder(5, payload, "k"))
+        assert e.value.status_code == 400

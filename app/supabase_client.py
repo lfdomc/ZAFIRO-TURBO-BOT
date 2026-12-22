@@ -401,6 +401,7 @@ async def generar_informe_periodo(desde_dt: datetime, hasta_dt: datetime, etique
                 if len(ejemplos_por_revisar) < 25:
                     ejemplos_por_revisar.append({
                         "id": f.get("id"), "propiedad": etiqueta_u, "tipo": t, "confianza": c, "fecha": fecha,
+                        "property_id": f.get("property_id"),
                         "mensaje": (f.get("contenido") or "")[:220],
                         "estado_revision": (estado_rev or {}).get("resultado"),
                     })
@@ -1488,3 +1489,19 @@ async def ultimas_modificaciones() -> tuple[dict[str, datetime], datetime | None
         if resp.status_code == 200 and resp.json():
             general = _parsear_fecha(resp.json()[0].get("actualizado_en"))
     return por_propiedad, general
+
+
+async def obtener_consulta_historial(historial_id: int) -> dict | None:
+    """Una fila de historial_archivo (id, property_id, unit_id, contenido) o None."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{_base_url()}/rest/v1/historial_archivo?id=eq.{int(historial_id)}"
+                f"&select=id,property_id,unit_id,contenido&limit=1",
+                headers=_headers(),
+            )
+        filas = resp.json() if resp.status_code == 200 else []
+        return filas[0] if filas else None
+    except Exception as e:
+        logger.warning(f"No se pudo leer la consulta {historial_id}: {e}")
+        return None

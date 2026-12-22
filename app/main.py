@@ -76,12 +76,13 @@ def _normalizar(texto: str) -> str:
 def _palabra_parecida(palabra: str, tokens: list[str]) -> bool:
     """True si alguna palabra del mensaje se parece lo bastante a `palabra`
     como para ser un error de escritura (ej. "mistico" por "mistica": una
-    letra distinta). Solo para palabras de 5+ letras, con un umbral alto
+    letra distinta, o "urbn" por "urban": una letra de menos). Solo para
+    nombres de 5+ letras (el mensaje puede traer la palabra con 4), con un umbral alto
     (0.8) y la misma letra inicial, para no confundir nombres distintos."""
     if len(palabra) < 5:
         return False
     for t in tokens:
-        if len(t) < 5 or t[0] != palabra[0] or abs(len(t) - len(palabra)) > 1:
+        if len(t) < 4 or t[0] != palabra[0] or abs(len(t) - len(palabra)) > 1:
             continue
         if difflib.SequenceMatcher(None, palabra, t).ratio() >= 0.8:
             return True
@@ -125,10 +126,22 @@ async def _detectar_property_y_unidad(texto_usuario: str) -> tuple[str | None, s
         return pid, uid, []
 
     coincidencias_prop = set()
+    palabras_acertadas: dict[str, int] = {}
     for f in filas:
-        palabras = [w for w in _normalizar(f["nombre"]).split() if len(w) >= 3 and w not in PALABRAS_GENERICAS]
-        if any(w in texto_norm for w in palabras):
+        palabras = {w for w in _normalizar(f["nombre"]).split() if len(w) >= 3 and w not in PALABRAS_GENERICAS}
+        acertadas = sum(1 for w in palabras if w in texto_norm)
+        if acertadas:
             coincidencias_prop.add(f["id"])
+            palabras_acertadas[f["id"]] = acertadas
+
+    # Una palabra suelta de la zona ("Jaco" en "Ocean Nest · Live Jaco") no debe empatar con
+    # el nombre completo de otra casa ("casa mar a mar caletas de jaco"): si una propiedad
+    # acierta más palabras de su nombre que todas las demás, esa es. Un empate real
+    # (solo "Hacienda Pinilla") sigue siendo ambiguo.
+    if len(coincidencias_prop) > 1:
+        orden = sorted(palabras_acertadas.values(), reverse=True)
+        if orden[0] > orden[1]:
+            coincidencias_prop = {max(palabras_acertadas, key=palabras_acertadas.get)}
 
     if not coincidencias_prop:
         # Sin coincidencia exacta: se prueba con tolerancia a errores de
