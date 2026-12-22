@@ -297,7 +297,7 @@ async def generar_informe_mensual(anio: int, mes: int) -> dict:
 # (precio, horario, ubicación, reglas). Los demás (mantenimiento, limpieza, queja,
 # requiere_aprobacion, emergencia...) son situaciones, no datos faltantes: nunca se
 # dan por resueltas automáticamente.
-TIPOS_REVISABLES_AUTO = ("informativa", "administrativo", "otro")
+TIPOS_REVISABLES_AUTO = ("informativa", "administrativo", "otro", "requiere_aprobacion")
 
 
 async def generar_informe_periodo(desde_dt: datetime, hasta_dt: datetime, etiqueta_periodo: str | None = None) -> dict:
