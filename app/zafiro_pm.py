@@ -5,7 +5,7 @@ El portal (Next.js + Supabase Auth) no ofrece enlaces iCal ni API de reservas, p
     "<huésped> · <origen> · YYYY-MM-DD → YYYY-MM-DD · N noches[ · nota]"
 dentro de una fila `cal-row` cuyo nombre sale de `aria-label="Resaltar la fila de <casa>"`.
 
-Flujo cada ZAFIRO_PM_INTERVALO_HORAS (3 por defecto):
+Flujo a las horas fijas de Costa Rica ZAFIRO_PM_HORAS (por defecto 6, 12 y 19):
   1. Descubre la URL de Supabase y la clave pública (anon) desde los scripts de /login.
   2. Inicia sesión con ZAFIRO_PM_USUARIO / ZAFIRO_PM_CLAVE (variables de Railway; nunca se registran).
   3. Pide /dashboard/calendario con la cookie de sesión y extrae las filas.
@@ -20,7 +20,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 import httpx
@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 URL_PORTAL = os.getenv("ZAFIRO_PM_URL", "https://auditoria.zafiropm.com").rstrip("/")
+ZONA_CR = timezone(timedelta(hours=-6))  # Costa Rica no tiene horario de verano
+HORAS_POR_DEFECTO = (6, 12, 19)
+REINTENTO_MINUTOS = 30  # un solo reintento si la lectura falla por algo que puede ser pasajero
+MAX_EDAD_AL_ARRANCAR_H = 6  # al arrancar se lee de inmediato si la foto es más vieja que esto (o no hay)
 MAX_HTML = 5_000_000
 MAX_SCRIPTS = 40
 LIMITE_COOKIE = 3180  # tamaño de cada trozo de cookie que usa @supabase/ssr
@@ -40,13 +44,18 @@ PROPORCION_MINIMA = 0.5  # si la lectura trae menos de esta proporción de la fo
 
 _estado: dict = {
     "corriendo": False, "ultimo_intento": None, "ultimo_ok": None, "ultimo_error": None,
-    "filas_leidas": 0, "reservas_guardadas": 0, "sin_equivalencia": {},
+    "filas_leidas": 0, "reservas_guardadas": 0, "sin_equivalencia": {}, "reintentable": False,
 }
 _tarea_bucle: asyncio.Task | None = None
 
 
 class ErrorPortal(Exception):
-    """Error esperable al leer el portal; el mensaje se muestra tal cual en el panel."""
+    """Error esperable al leer el portal; el mensaje se muestra tal cual en el panel.
+    reintentable=False en los casos donde repetir no sirve o puede bloquear la cuenta (clave rechazada)."""
+
+    def __init__(self, mensaje: str, reintentable: bool = True):
+        super().__init__(mensaje)
+        self.reintentable = reintentable
 
 
 def _usuario() -> str:
@@ -61,11 +70,25 @@ def configurado() -> bool:
     return bool(_usuario() and _clave())
 
 
-def _intervalo_horas() -> float:
-    try:
-        return max(1.0, float(os.getenv("ZAFIRO_PM_INTERVALO_HORAS", "3")))
-    except ValueError:
-        return 3.0
+def horas_programadas() -> list[int]:
+    """Horas del día (hora de Costa Rica) en que se lee el portal. ZAFIRO_PM_HORAS="6,12,19" por defecto."""
+    horas = set()
+    for trozo in os.getenv("ZAFIRO_PM_HORAS", "").split(","):
+        trozo = trozo.strip()
+        if trozo.isdigit() and 0 <= int(trozo) <= 23:
+            horas.add(int(trozo))
+    return sorted(horas) or list(HORAS_POR_DEFECTO)
+
+
+def proxima_lectura(ahora: datetime | None = None) -> datetime:
+    """Próxima hora programada (estrictamente posterior a `ahora`), en hora de Costa Rica."""
+    ahora = (ahora or datetime.now(timezone.utc)).astimezone(ZONA_CR)
+    for dia in (0, 1):
+        for h in horas_programadas():
+            candidata = (ahora + timedelta(days=dia)).replace(hour=h, minute=0, second=0, microsecond=0)
+            if candidata > ahora:
+                return candidata
+    raise RuntimeError("sin horas programadas")  # inalcanzable: horas_programadas nunca está vacía
 
 
 # ------------------------------------------------------------
@@ -158,7 +181,7 @@ async def _iniciar_sesion(client: httpx.AsyncClient, url: str, clave_publica: st
         headers={"apikey": clave_publica, "Content-Type": "application/json"},
     )
     if resp.status_code in (400, 401, 422):
-        raise ErrorPortal("El portal rechazó el usuario o la clave (revisá ZAFIRO_PM_USUARIO y ZAFIRO_PM_CLAVE).")
+        raise ErrorPortal("El portal rechazó el usuario o la clave (revisá ZAFIRO_PM_USUARIO y ZAFIRO_PM_CLAVE).", reintentable=False)
     if resp.status_code != 200:
         raise ErrorPortal(f"El ingreso al portal falló (HTTP {resp.status_code}).")
     sesion = resp.json()
@@ -211,7 +234,8 @@ async def sincronizar(forzar: bool = False, client: httpx.AsyncClient | None = N
         client = httpx.AsyncClient(timeout=30.0, follow_redirects=False, headers={"User-Agent": "Mozilla/5.0 (compatible; ZafiroBot/1.0)"})
     try:
         if not configurado():
-            raise ErrorPortal("Faltan las variables ZAFIRO_PM_USUARIO y ZAFIRO_PM_CLAVE en Railway.")
+            raise ErrorPortal("Faltan las variables ZAFIRO_PM_USUARIO y ZAFIRO_PM_CLAVE en Railway.", reintentable=False)
+        _estado["reintentable"] = False
         filas = await leer_portal(client)
         r = ical_calendarios.normalizar_foto(filas)
         if not r["reservas"]:
@@ -226,17 +250,17 @@ async def sincronizar(forzar: bool = False, client: httpx.AsyncClient | None = N
         if not await supabase_client.guardar_foto_calendario(datetime.now(timezone.utc).isoformat(), r["reservas"]):
             raise ErrorPortal("Leí el portal pero no pude guardar la foto.")
         _estado.update(
-            ultimo_ok=datetime.now(timezone.utc).isoformat(), ultimo_error=None, filas_leidas=len(filas),
+            ultimo_ok=datetime.now(timezone.utc).isoformat(), ultimo_error=None, reintentable=False, filas_leidas=len(filas),
             reservas_guardadas=len(r["reservas"]), sin_equivalencia=r["sin_equivalencia"],
         )
     except ErrorPortal as e:
-        _estado["ultimo_error"] = str(e)
+        _estado.update(ultimo_error=str(e), reintentable=e.reintentable)
         logger.warning(f"Lector de Zafiro PM: {e}")
     except httpx.HTTPError as e:
-        _estado["ultimo_error"] = f"No se pudo conectar con el portal ({type(e).__name__})."
+        _estado.update(ultimo_error=f"No se pudo conectar con el portal ({type(e).__name__}).", reintentable=True)
         logger.warning(f"Lector de Zafiro PM: fallo de red {type(e).__name__}")
     except Exception as e:  # nunca incluir credenciales en el mensaje
-        _estado["ultimo_error"] = f"Error inesperado leyendo el portal ({type(e).__name__})."
+        _estado.update(ultimo_error=f"Error inesperado leyendo el portal ({type(e).__name__}).", reintentable=True)
         logger.error(f"Lector de Zafiro PM: error inesperado {type(e).__name__}: {e}")
     finally:
         _estado["corriendo"] = False
@@ -245,14 +269,40 @@ async def sincronizar(forzar: bool = False, client: httpx.AsyncClient | None = N
     return dict(_estado)
 
 
+def _es_vieja(capturado_en: str | None) -> bool:
+    if not capturado_en:
+        return True
+    try:
+        t = datetime.fromisoformat(str(capturado_en).replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc) - t > timedelta(hours=MAX_EDAD_AL_ARRANCAR_H)
+    except ValueError:
+        return True
+
+
+async def _leer_con_reintento():
+    est = await sincronizar()
+    if est.get("ultimo_error") and est.get("reintentable"):
+        await asyncio.sleep(REINTENTO_MINUTOS * 60)
+        await sincronizar()
+
+
 async def _bucle():
     await asyncio.sleep(90)  # después de la primera lectura de los enlaces iCal
+    try:  # al desplegar o reiniciar: si la foto está vieja (o no existe), no esperar a la próxima hora
+        foto = await supabase_client.obtener_foto_calendario()
+        if _es_vieja((foto or {}).get("capturado_en")):
+            await _leer_con_reintento()
+    except Exception as e:
+        logger.error(f"Fallo en la lectura inicial de Zafiro PM: {type(e).__name__}")
     while True:
+        espera = (proxima_lectura() - datetime.now(timezone.utc)).total_seconds()
+        await asyncio.sleep(max(1.0, espera))
         try:
-            await sincronizar()
+            await _leer_con_reintento()
         except Exception as e:
             logger.error(f"Fallo en el ciclo del lector de Zafiro PM: {type(e).__name__}")
-        await asyncio.sleep(_intervalo_horas() * 3600)
 
 
 def iniciar_bucle() -> None:
@@ -271,7 +321,11 @@ def iniciar_bucle() -> None:
 @router.get("/admin/zafiro-pm/estado")
 async def estado(x_admin_key: str | None = Header(default=None)):
     ical_calendarios._verificar(x_admin_key)
-    return {**_estado, "configurado": configurado(), "intervalo_horas": _intervalo_horas()}
+    return {
+        **_estado, "configurado": configurado(),
+        "horarios": [f"{h:02d}:00" for h in horas_programadas()],
+        "proxima_lectura": proxima_lectura().isoformat(),
+    }
 
 
 @router.post("/admin/zafiro-pm/leer")

@@ -194,3 +194,35 @@ def test_sin_variables_no_arranca_y_el_endpoint_avisa(monkeypatch):
     with pytest.raises(Exception) as e:
         asyncio.run(zp.leer_ahora(forzar=False, x_admin_key="x"))
     assert getattr(e.value, "status_code", None) == 400
+
+
+def test_horas_programadas_y_proxima_lectura_en_hora_de_costa_rica(monkeypatch):
+    from datetime import datetime, timezone
+    monkeypatch.delenv("ZAFIRO_PM_HORAS", raising=False)
+    assert zp.horas_programadas() == [6, 12, 19]
+    cr = lambda y, m, d, h, mi=0: datetime(y, m, d, h, mi, tzinfo=zp.ZONA_CR)
+    assert zp.proxima_lectura(cr(2026, 12, 31, 5, 59)) == cr(2026, 12, 31, 6)
+    assert zp.proxima_lectura(cr(2026, 12, 31, 6)) == cr(2026, 12, 31, 12)  # justo a la hora: la siguiente
+    assert zp.proxima_lectura(cr(2026, 12, 31, 15, 4)) == cr(2026, 12, 31, 19)
+    assert zp.proxima_lectura(cr(2026, 12, 31, 19, 1)) == cr(2027, 1, 1, 6)  # cruza al día siguiente
+    # una hora UTC se interpreta en Costa Rica: 01:00 UTC = 19:00 del día anterior en CR
+    assert zp.proxima_lectura(datetime(2027, 1, 1, 1, 0, tzinfo=timezone.utc)) == cr(2027, 1, 1, 6)
+    monkeypatch.setenv("ZAFIRO_PM_HORAS", "8, 25, x, 20")
+    assert zp.horas_programadas() == [8, 20]
+    monkeypatch.setenv("ZAFIRO_PM_HORAS", "basura")
+    assert zp.horas_programadas() == [6, 12, 19]
+
+
+def test_clave_rechazada_no_se_reintenta_pero_un_corte_de_red_si(monkeypatch):
+    _guardado(monkeypatch)
+    client, _ = _portal(usuario_ok=False)
+    assert asyncio.run(zp.sincronizar(client=client))["reintentable"] is False
+    client, _ = _portal(calendario="<html>otra cosa</html>")
+    assert asyncio.run(zp.sincronizar(client=client))["reintentable"] is True
+
+
+def test_foto_vieja_o_ausente_dispara_lectura_al_arrancar():
+    from datetime import datetime, timedelta, timezone
+    assert zp._es_vieja(None) and zp._es_vieja("basura")
+    assert zp._es_vieja((datetime.now(timezone.utc) - timedelta(hours=7)).isoformat())
+    assert not zp._es_vieja((datetime.now(timezone.utc) - timedelta(hours=1)).isoformat())
