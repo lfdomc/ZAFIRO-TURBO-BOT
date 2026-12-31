@@ -1653,3 +1653,57 @@ async def obtener_foto_calendario() -> dict | None:
     except Exception as e:
         logger.warning(f"Fallo leyendo calendario_foto: {e}")
     return None
+
+
+async def listar_entradas_hechas(desde: str) -> list[str] | None:
+    """Claves de las entradas marcadas como atendidas con día >= `desde` (YYYY-MM-DD). None si falla la lectura."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{_base_url()}/rest/v1/entradas_hechas?select=clave&dia=gte.{desde}&limit=2000",
+                headers=_headers(),
+            )
+        if resp.status_code != 200:
+            logger.error(f"Error listando entradas_hechas: HTTP {resp.status_code}: {resp.text}")
+            return None
+        return [f["clave"] for f in resp.json()]
+    except Exception as e:
+        logger.error(f"Fallo listando entradas_hechas: {e}")
+        return None
+
+
+async def marcar_entrada_hecha(clave: str, dia: str, hecha: bool) -> bool:
+    """Marca (upsert) o desmarca (delete) una entrada del día."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            if hecha:
+                resp = await client.post(
+                    f"{_base_url()}/rest/v1/entradas_hechas?on_conflict=clave",
+                    json={"clave": clave, "dia": dia},
+                    headers={**_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+                )
+            else:
+                resp = await client.delete(
+                    f"{_base_url()}/rest/v1/entradas_hechas",
+                    params={"clave": f"eq.{clave}"},
+                    headers={**_headers(), "Prefer": "return=minimal"},
+                )
+        if resp.status_code in (200, 201, 204):
+            return True
+        logger.error(f"Error guardando entradas_hechas: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo guardando entradas_hechas: {e}")
+    return False
+
+
+async def borrar_entradas_hechas_antes(dia: str) -> None:
+    """Limpieza: quita las marcas de días anteriores a `dia`."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            await client.delete(
+                f"{_base_url()}/rest/v1/entradas_hechas",
+                params={"dia": f"lt.{dia}"},
+                headers={**_headers(), "Prefer": "return=minimal"},
+            )
+    except Exception as e:
+        logger.warning(f"Fallo limpiando entradas_hechas: {e}")

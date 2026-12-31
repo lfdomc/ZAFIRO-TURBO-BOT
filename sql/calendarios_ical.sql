@@ -31,3 +31,15 @@ create table if not exists public.calendario_foto (
 );
 
 alter table public.calendario_foto enable row level security;
+
+-- Entradas del día marcadas como atendidas (se comparten entre todos los navegadores).
+-- La clave es "<día>|<property_id>|<unit_id>|<fin de la estadía>". Solo la usa el backend; RLS activa y sin políticas.
+create table if not exists public.entradas_hechas (
+  clave      text primary key,
+  dia        date not null,
+  marcado_en timestamptz not null default now()
+);
+
+create index if not exists entradas_hechas_dia_idx on public.entradas_hechas (dia);
+
+alter table public.entradas_hechas enable row level security;

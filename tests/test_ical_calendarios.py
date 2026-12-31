@@ -7,6 +7,12 @@ from fastapi import HTTPException
 
 from app import admin, ical_calendarios as ic, supabase_client
 
+@pytest.fixture(autouse=True)
+def _hoy_fijo(monkeypatch):
+    """Las pruebas usan fechas de fin de 2026: se fija 'hoy' para que no dependan del día real."""
+    monkeypatch.setattr(ic, "_hoy", lambda: date(2026, 12, 31))
+
+
 ICAL_AIRBNB = (
     "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Airbnb Inc//Hosting Calendar 1.0//EN\r\nCALSCALE:GREGORIAN\r\n"
     "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261230\r\nDTEND;VALUE=DATE:20270102\r\nSUMMARY:Reserved\r\n"
@@ -290,3 +296,92 @@ def test_heavenly_highlands_no_se_administra_y_no_entra_al_calendario():
         {"property_id": "farmstay", "unit_id": "farmstay-main", "inicio": "2027-01-01", "fin": "2027-01-03", "tipo": "reserva",
          "origen": "Airbnb", "huesped": "Ana", "nota": "", "uid": "z"}]}
     assert ic.fusionar_foto([], vieja) == []
+
+
+def test_marcas_de_entradas_hechas_validan_clave_y_guardan(monkeypatch):
+    monkeypatch.setattr(admin, "_verificar_admin_key", lambda k: None)
+    guardado = []
+
+    async def marcar(clave, dia, hecha):
+        guardado.append((clave, dia, hecha))
+        return True
+
+    async def limpiar(dia):
+        guardado.append(("limpieza", dia))
+
+    monkeypatch.setattr(supabase_client, "marcar_entrada_hecha", marcar)
+    monkeypatch.setattr(supabase_client, "borrar_entradas_hechas_antes", limpiar)
+    clave = "2027-01-03|hermosa-palms|u23a|2027-01-06"
+    r = asyncio.run(ic.marcar_entrada({"clave": clave, "hecha": True}, "k"))
+    assert r == {"clave": clave, "hecha": True}
+    assert guardado[0] == (clave, "2027-01-03", True) and guardado[1][0] == "limpieza"
+    asyncio.run(ic.marcar_entrada({"clave": clave, "hecha": False}, "k"))
+    assert guardado[-1] == (clave, "2027-01-03", False)  # al desmarcar no hay limpieza
+    for malo in ["", None, 5, "x|y|z|w", "2027-02-30|a|b|2027-03-01", "2027-01-03|a|b|2027-01-03", "2027-01-03|a;drop|b|2027-01-05", "2027-01-03|a|b|2027-01-05|extra"]:
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ic.marcar_entrada({"clave": malo, "hecha": True}, "k"))
+        assert e.value.status_code == 400
+    with pytest.raises(HTTPException):
+        asyncio.run(ic.marcar_entrada({"clave": clave, "hecha": "si"}, "k"))
+
+
+def test_listar_entradas_hechas_devuelve_claves_y_error_claro(monkeypatch):
+    monkeypatch.setattr(admin, "_verificar_admin_key", lambda k: None)
+
+    async def listar_ok(desde):
+        return ["a"]
+
+    async def listar_mal(desde):
+        return None
+
+    monkeypatch.setattr(supabase_client, "listar_entradas_hechas", listar_ok)
+    assert asyncio.run(ic.listar_entradas_hechas("2027-01-01", "k")) == {"hechas": ["a"]}
+    monkeypatch.setattr(supabase_client, "listar_entradas_hechas", listar_mal)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ic.listar_entradas_hechas("2027-01-01", "k"))
+    assert e.value.status_code == 502
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ic.listar_entradas_hechas("mañana", "k"))
+    assert e.value.status_code == 400
+
+
+def test_podar_eventos_quita_lo_que_termino_hace_mas_de_7_dias():
+    hoy = date(2027, 1, 10)
+    evs = [
+        {"uid": "viejo", "inicio": "2026-12-20", "fin": "2027-01-02"},   # terminó hace 8 días: se va
+        {"uid": "limite", "inicio": "2026-12-30", "fin": "2027-01-03"},  # terminó hace 7 días: se queda
+        {"uid": "reciente", "inicio": "2027-01-05", "fin": "2027-01-08"},
+        {"uid": "futuro", "inicio": "2027-02-01", "fin": "2027-02-05"},
+        {"uid": "sin_fin"},
+    ]
+    assert [e["uid"] for e in ic.podar_eventos(evs, hoy)] == ["limite", "reciente", "futuro", "sin_fin"]
+
+
+def test_sincronizar_guarda_solo_eventos_vigentes_y_limpia_marcas(monkeypatch):
+    monkeypatch.setattr(ic, "_hoy", lambda: date(2027, 3, 1))  # la reserva del ICAL de prueba ya es vieja
+    guardado = {}
+
+    async def descargar(url):
+        return ICAL_AIRBNB
+
+    async def actualizar(id_, datos):
+        guardado.update(datos)
+        return True
+
+    monkeypatch.setattr(ic, "_descargar", descargar)
+    monkeypatch.setattr(supabase_client, "actualizar_calendario_ical", actualizar)
+    r = asyncio.run(ic.sincronizar_calendario({"id": 1, "url": "https://x.com/a.ics", "eventos": []}))
+    assert r["ok"] and guardado["eventos"] == []
+
+    limpiezas = []
+
+    async def listar(solo_activos=False):
+        return []
+
+    async def borrar(dia):
+        limpiezas.append(dia)
+
+    monkeypatch.setattr(supabase_client, "listar_calendarios_ical", listar)
+    monkeypatch.setattr(supabase_client, "borrar_entradas_hechas_antes", borrar)
+    asyncio.run(ic.sincronizar_todos())
+    assert limpiezas == ["2027-02-22"]

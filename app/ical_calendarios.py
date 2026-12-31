@@ -30,6 +30,7 @@ logger = logging.getLogger("ical_calendarios")
 router = APIRouter()
 
 INTERVALO_HORAS = 3
+DIAS_CONSERVAR = 7  # lo que ya terminó hace más de esto se borra (eventos guardados y marcas de entradas)
 MAX_BYTES = 2_000_000
 ORIGENES_VALIDOS = {"Airbnb", "Booking", "VRBO", "Directa", "Otro"}
 
@@ -168,12 +169,22 @@ async def _descargar(url: str) -> str:
     return texto
 
 
+def _hoy() -> date:
+    return date.today()
+
+
+def podar_eventos(eventos: list[dict], hoy: date | None = None) -> list[dict]:
+    """Quita los eventos que terminaron hace más de DIAS_CONSERVAR días. Los futuros y los recientes se conservan."""
+    limite = ((hoy or _hoy()) - timedelta(days=DIAS_CONSERVAR)).isoformat()
+    return [e for e in eventos if str(e.get("fin") or "9999-12-31") >= limite]
+
+
 async def sincronizar_calendario(fila: dict) -> dict:
     """Lee un calendario y guarda el resultado. Si falla, conserva los eventos anteriores
     y deja el motivo en `ultimo_error`. Devuelve {'ok': bool, 'eventos': n, 'error': str|None}."""
     ahora = datetime.now(timezone.utc).isoformat()
     try:
-        eventos = parsear_ical(await _descargar(fila["url"]))
+        eventos = podar_eventos(parsear_ical(await _descargar(fila["url"])))
     except Exception as e:
         motivo = str(e)[:300] or e.__class__.__name__
         logger.warning(f"No se pudo leer el calendario {fila.get('id')}: {motivo}")
@@ -193,6 +204,7 @@ async def sincronizar_todos() -> dict:
     try:
         filas = await supabase_client.listar_calendarios_ical(solo_activos=True) or []
         _estado["total"] = len(filas)
+        await supabase_client.borrar_entradas_hechas_antes((_hoy() - timedelta(days=DIAS_CONSERVAR)).isoformat())
         for fila in filas:
             r = await sincronizar_calendario(fila)
             _estado["hechos"] += 1
@@ -576,3 +588,52 @@ async def cargar_foto(payload: dict, x_admin_key: str | None = Header(default=No
         raise HTTPException(status_code=500, detail="No se pudo guardar la foto.")
     return {"guardadas": len(r["reservas"]), "sin_equivalencia": r["sin_equivalencia"],
             "descartadas": r["descartadas"], "duplicadas": r["duplicadas"], "capturado_en": capturado}
+
+
+# ------------------------------------------------------------
+# Entradas del día marcadas como atendidas (compartidas entre navegadores)
+# ------------------------------------------------------------
+_RE_CLAVE_ENTRADA = re.compile(r"^\d{4}-\d{2}-\d{2}\|[A-Za-z0-9_-]{1,80}\|[A-Za-z0-9_-]{0,80}\|\d{4}-\d{2}-\d{2}$")
+
+
+def _validar_clave_entrada(clave: object) -> str:
+    """La clave es "<día>|<property_id>|<unit_id>|<fin>"; se valida el formato y que las fechas existan."""
+    if not isinstance(clave, str) or not _RE_CLAVE_ENTRADA.match(clave):
+        raise HTTPException(status_code=400, detail="Clave de entrada inválida.")
+    dia, _, _, fin = clave.split("|")
+    try:
+        d, f = date.fromisoformat(dia), date.fromisoformat(fin)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Clave de entrada inválida (fecha).")
+    if f <= d:
+        raise HTTPException(status_code=400, detail="Clave de entrada inválida (la salida debe ser posterior a la entrada).")
+    return dia
+
+
+@router.get("/admin/entradas-hechas")
+async def listar_entradas_hechas(desde: str = Query(..., description="YYYY-MM-DD"), x_admin_key: str | None = Header(default=None)):
+    _verificar(x_admin_key)
+    try:
+        date.fromisoformat(desde)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="'desde' debe ser YYYY-MM-DD.")
+    claves = await supabase_client.listar_entradas_hechas(desde)
+    if claves is None:
+        raise HTTPException(status_code=502, detail="No se pudieron leer las marcas (¿falta crear la tabla entradas_hechas en Supabase?).")
+    return {"hechas": claves}
+
+
+@router.post("/admin/entradas-hechas")
+async def marcar_entrada(payload: dict, x_admin_key: str | None = Header(default=None)):
+    """Body: {clave, hecha: true|false}. Marca o desmarca una entrada del día."""
+    _verificar(x_admin_key)
+    clave = payload.get("clave")
+    dia = _validar_clave_entrada(clave)
+    hecha = payload.get("hecha")
+    if not isinstance(hecha, bool):
+        raise HTTPException(status_code=400, detail="Falta 'hecha' (true o false).")
+    if not await supabase_client.marcar_entrada_hecha(clave, dia, hecha):
+        raise HTTPException(status_code=502, detail="No se pudo guardar la marca.")
+    if hecha:  # limpieza barata: solo al marcar, para que la tabla no crezca
+        await supabase_client.borrar_entradas_hechas_antes((_hoy() - timedelta(days=DIAS_CONSERVAR)).isoformat())
+    return {"clave": clave, "hecha": hecha}
