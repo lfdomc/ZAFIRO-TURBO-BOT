@@ -1622,3 +1622,34 @@ async def borrar_calendario_ical(calendario_id: int) -> bool:
     except Exception as e:
         logger.error(f"Fallo borrando calendarios_ical {calendario_id}: {e}")
     return False
+
+
+async def guardar_foto_calendario(capturado_en: str, reservas: list[dict]) -> bool:
+    """Guarda (reemplaza) la foto de Zafiro PM: una sola fila, id=1."""
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{_base_url()}/rest/v1/calendario_foto?on_conflict=id",
+                json={"id": 1, "capturado_en": capturado_en, "reservas": reservas},
+                headers={**_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+            )
+        if resp.status_code in (200, 201, 204):
+            return True
+        logger.error(f"Error guardando calendario_foto: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo guardando calendario_foto: {e}")
+    return False
+
+
+async def obtener_foto_calendario() -> dict | None:
+    """{capturado_en, reservas} o None si no hay foto cargada (o la tabla no existe todavía)."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(f"{_base_url()}/rest/v1/calendario_foto?id=eq.1&select=capturado_en,reservas", headers=_headers())
+        if resp.status_code == 200 and resp.json():
+            return resp.json()[0]
+        if resp.status_code != 200:
+            logger.warning(f"No se pudo leer calendario_foto: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.warning(f"Fallo leyendo calendario_foto: {e}")
+    return None

@@ -225,6 +225,127 @@ def iniciar_bucle() -> None:
 
 
 # ------------------------------------------------------------
+# Foto de Zafiro PM (para las casas que no tienen enlace iCal)
+# ------------------------------------------------------------
+# Nombre de la casa en el portal de Zafiro PM -> (property_id, unit_id) del panel.
+# Casa Calma y Nosara Estates 32-S no tienen equivalente en el panel todavía.
+EQUIVALENCIAS_ZAFIRO: dict[str, tuple[str, str]] = {
+    "Ocean Nest · Live Jaco": ("ocean-nest-live-jaco", "ocean-nest-1801"),
+    "Casa Lévita + Studio": ("nosara-estates", "levita"),
+    "Casa Levita": ("nosara-estates", "levita"),
+    "Hermosa Palms Zafiro": ("hermosa-palms", "u23b"),
+    "Hermosa Palms - 23A": ("hermosa-palms", "u23a"),
+    "Hacienda Pinilla 241": ("del-roble", "roble-241"),
+    "Praia 37 · 2BR": ("praia", "praia37"),
+    "Praia 38 · 2BR": ("praia", "praia38"),
+    "Praia 40 · 2BR": ("praia", "praia40"),
+    "Praia 41 · 2BR": ("praia", "praia41"),
+    "Praia 42 · 2BR": ("praia", "praia42"),
+    "Praia 43 · 3BR": ("praia", "praia43"),
+    "Casa Malinches 26A": ("malinches", "malinches-26a"),
+    "Casa Oasis Apto #1": ("villa-verde", "oasis1"),
+    "Casa Oasis Apto #2": ("villa-verde", "oasis2"),
+    "Casa Oasis Apto #3": ("villa-verde", "oasis3"),
+    "Casa Oasis Apto #4": ("villa-verde", "oasis4"),
+    "Casa Providencia": ("casa-providencia", "providencia-main"),
+    "Casa Armonía · Las Brisas 58": ("casa-armonia", "armonia"),
+    "Casa Celeste": ("arenas", "arenas-celeste"),
+    "Casa Mistica": ("casa-mistica", "barca5"),
+    "Heavenly Highlands": ("farmstay", "farmstay-main"),
+    "Casa Paradise Maramar": ("mar-a-mar-caletas", "mar-a-mar-703b"),
+    "Mountain & City View": ("urban-escalante", "u2307"),
+    "The Gourmet Terrace & Coffee": ("urban-escalante", "u1208b"),
+    "Volcano & Sunset Views": ("urban-escalante", "u1411"),
+    "Skyhome Mountain & Park": ("qbo", "u1422"),
+}
+ORIGENES_ZAFIRO = {"Airbnb", "Directa", "Dueño", "Booking", "VRBO"}
+MAX_FILAS_FOTO = 3000
+
+
+def normalizar_foto(filas: list) -> dict:
+    """Convierte las filas leídas del portal [casa, huésped, origen, entrada, salida, nota]
+    (o diccionarios con esas claves) en reservas por unidad. Devuelve:
+      reservas: lista de {property_id, unit_id, inicio, fin, tipo, origen, huesped, nota, uid}
+      sin_equivalencia: {nombre de casa: cantidad}   descartadas: filas inválidas   duplicadas: repetidas
+    Una reserva repetida (mismas fechas en la misma unidad, ej. Casa Levita y Casa Lévita + Studio)
+    se guarda una sola vez; gana la confirmada sobre la consulta."""
+    sin_equivalencia: dict[str, int] = {}
+    descartadas = duplicadas = 0
+    por_clave: dict[tuple, dict] = {}
+    for fila in filas:
+        if isinstance(fila, dict):
+            fila = [fila.get(k, "") for k in ("casa", "huesped", "origen", "entrada", "salida", "nota")]
+        if not isinstance(fila, (list, tuple)) or len(fila) < 5:
+            descartadas += 1
+            continue
+        casa, huesped, origen, entrada, salida = (str(x or "").strip() for x in fila[:5])
+        nota = str(fila[5] if len(fila) > 5 and fila[5] else "").strip()
+        destino = EQUIVALENCIAS_ZAFIRO.get(casa)
+        if not destino:
+            sin_equivalencia[casa] = sin_equivalencia.get(casa, 0) + 1
+            continue
+        try:
+            ini, fin = date.fromisoformat(entrada), date.fromisoformat(salida)
+        except ValueError:
+            descartadas += 1
+            continue
+        if fin <= ini or origen not in ORIGENES_ZAFIRO:
+            descartadas += 1
+            continue
+        tipo = "consulta" if "consulta" in nota.lower() else "reserva"
+        reserva = {
+            "property_id": destino[0], "unit_id": destino[1], "inicio": entrada, "fin": salida, "tipo": tipo,
+            "origen": origen, "huesped": huesped[:80], "nota": nota[:120],
+            "uid": f"zpm|{destino[1] or destino[0]}|{entrada}|{salida}",
+        }
+        clave = (destino[0], destino[1], entrada, salida)
+        previa = por_clave.get(clave)
+        if previa is None:
+            por_clave[clave] = reserva
+        else:
+            duplicadas += 1
+            if previa["tipo"] == "consulta" and tipo == "reserva":
+                por_clave[clave] = reserva
+    return {
+        "reservas": sorted(por_clave.values(), key=lambda r: (r["property_id"], r["unit_id"], r["inicio"])),
+        "sin_equivalencia": sin_equivalencia, "descartadas": descartadas, "duplicadas": duplicadas,
+    }
+
+
+def fusionar_foto(filas: list[dict], foto: dict | None) -> list[dict]:
+    """Combina los calendarios iCal con la foto de Zafiro PM:
+      - Unidades con iCal: el iCal manda (fechas al día); si una reserva tiene las mismas fechas
+        que una de la foto, se le agrega el nombre del huésped y el origen real.
+      - Unidades sin iCal: se dibujan con la foto, marcadas fuente='zafiro'."""
+    if not foto or not foto.get("reservas"):
+        return filas
+    por_unidad: dict[tuple[str, str], list[dict]] = {}
+    for r in foto["reservas"]:
+        por_unidad.setdefault((r["property_id"], r.get("unit_id") or ""), []).append(r)
+    resultado = []
+    con_ical = set()
+    for fila in filas:
+        clave = _clave(fila)
+        con_ical.add(clave)
+        mismas = {(r["inicio"], r["fin"]): r for r in por_unidad.get(clave, [])}
+        eventos = []
+        for ev in fila.get("eventos") or []:
+            r = mismas.get((ev.get("inicio"), ev.get("fin")))
+            if r and ev.get("tipo") in ("reserva", "bloqueo"):
+                ev = {**ev, "huesped": r["huesped"], "nota": r["nota"], "origen": r["origen"]}
+            eventos.append(ev)
+        resultado.append({**fila, "eventos": eventos})
+    for clave, reservas in por_unidad.items():
+        if clave in con_ical:
+            continue
+        resultado.append({
+            "property_id": clave[0], "unit_id": clave[1], "origen": "Airbnb", "fuente": "zafiro",
+            "eventos": reservas, "ultima_lectura": foto.get("capturado_en"), "ultimo_error": None,
+        })
+    return resultado
+
+
+# ------------------------------------------------------------
 # Armado del multicalendario
 # ------------------------------------------------------------
 
@@ -268,9 +389,9 @@ def armar_multicalendario(filas: list[dict], nombres: dict[tuple[str, str], str]
                 continue
             por_casa.setdefault(_clave(fila), []).append({
                 "uid": ev.get("uid"), "inicio": ev["inicio"], "fin": ev["fin"],
-                "tipo": ev.get("tipo", "reserva"), "origen": fila.get("origen", "Airbnb"),
+                "tipo": ev.get("tipo", "reserva"), "origen": ev.get("origen") or fila.get("origen", "Airbnb"),
                 "resumen": ev.get("resumen", ""), "reserva_url": ev.get("reserva_url"),
-                "telefono_ult4": ev.get("telefono_ult4"),
+                "telefono_ult4": ev.get("telefono_ult4"), "huesped": ev.get("huesped"), "nota": ev.get("nota"),
             })
     estados: dict[tuple[str, str], dict] = {}
     for fila in filas:
@@ -286,14 +407,18 @@ def armar_multicalendario(filas: list[dict], nombres: dict[tuple[str, str], str]
         pid, uid = clave
         evs = por_casa.get(clave, [])
         reservas = [e for e in evs if e["tipo"] == "reserva"]
-        visibles = list(reservas)
+        visibles = list(reservas) + [e for e in evs if e["tipo"] == "consulta"]
         for b in (e for e in evs if e["tipo"] == "bloqueo"):
             visibles.extend(_restar_reservas(b, reservas))
         visibles.sort(key=lambda e: (e["inicio"], e["fin"]))
         salidas = {r["fin"] for r in reservas}
         for r in reservas:
             r["cambio_mismo_dia"] = r["inicio"] in salidas
-        casas.append({"property_id": pid, "unit_id": uid, "nombre": nombres.get(clave) or uid or pid, "eventos": visibles, **estados[clave]})
+        casas.append({
+            "property_id": pid, "unit_id": uid, "nombre": nombres.get(clave) or uid or pid, "eventos": visibles,
+            "fuente": "zafiro" if all(f.get("fuente") == "zafiro" for f in filas if _clave(f) == clave) else "ical",
+            **estados[clave],
+        })
     return {"desde": desde.isoformat(), "dias": dias, "casas": casas}
 
 
@@ -421,4 +546,27 @@ async def multicalendario(
     if filas is None:
         raise HTTPException(status_code=502, detail="No se pudieron leer los calendarios.")
     props = await supabase_client.listar_propiedades_con_datos()
-    return armar_multicalendario(filas, nombres_de_unidades(props), inicio, dias)
+    foto = await supabase_client.obtener_foto_calendario()
+    resultado = armar_multicalendario(fusionar_foto(filas, foto), nombres_de_unidades(props), inicio, dias)
+    resultado["foto_de"] = (foto or {}).get("capturado_en")
+    return resultado
+
+
+@router.post("/admin/multicalendario/foto")
+async def cargar_foto(payload: dict, x_admin_key: str | None = Header(default=None)):
+    """Carga la foto de reservas leída del portal de Zafiro PM. Reemplaza la anterior.
+    Body: {capturado_en?, reservas: [[casa, huesped, origen, entrada, salida, nota], ...]}."""
+    _verificar(x_admin_key)
+    filas = payload.get("reservas")
+    if not isinstance(filas, list) or not filas:
+        raise HTTPException(status_code=400, detail="Falta 'reservas' (una lista con al menos una fila).")
+    if len(filas) > MAX_FILAS_FOTO:
+        raise HTTPException(status_code=400, detail=f"Demasiadas filas (máximo {MAX_FILAS_FOTO}).")
+    r = normalizar_foto(filas)
+    if not r["reservas"]:
+        raise HTTPException(status_code=400, detail={"mensaje": "Ninguna fila coincide con una casa del panel.", "errores": [f"{k} ({v})" for k, v in r["sin_equivalencia"].items()][:5]})
+    capturado = (payload.get("capturado_en") or datetime.now(timezone.utc).isoformat())[:40]
+    if not await supabase_client.guardar_foto_calendario(capturado, r["reservas"]):
+        raise HTTPException(status_code=500, detail="No se pudo guardar la foto.")
+    return {"guardadas": len(r["reservas"]), "sin_equivalencia": r["sin_equivalencia"],
+            "descartadas": r["descartadas"], "duplicadas": r["duplicadas"], "capturado_en": capturado}

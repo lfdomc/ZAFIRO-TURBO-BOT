@@ -50,14 +50,14 @@ def test_validar_url_rechaza_inseguras(url):
 
 
 def test_validar_url_acepta_airbnb():
-    u = "https://www.airbnb.com/calendar/ical/t/5a47d70223b94ad4a40834b52e9556be.ics?locale=es-419"
+    u = "https://www.airbnb.com/calendar/ical/t/0123456789abcdef0123456789abcdef.ics?locale=es-419"
     assert ic.validar_url("  " + u + " ") == u
 
 
 def test_enmascarar_no_expone_el_token():
-    u = "https://www.airbnb.com/calendar/ical/t/5a47d70223b94ad4a40834b52e9556be.ics?locale=es-419"
+    u = "https://www.airbnb.com/calendar/ical/t/0123456789abcdef0123456789abcdef.ics?locale=es-419"
     m = ic.enmascarar_url(u)
-    assert "5a47d70223b94ad4a40834b52e9556be" not in m and m.startswith("www.airbnb.com/")
+    assert "0123456789abcdef0123456789abcdef" not in m and m.startswith("www.airbnb.com/")
 
 
 def _fila(pid, eventos, origen="Airbnb", error=None, lectura="2026-12-31T20:00:00+00:00", unit_id=""):
@@ -189,3 +189,91 @@ def test_bloqueo_se_recorta_alrededor_de_reservas_de_otro_anuncio():
     r = ic.armar_multicalendario(filas, {}, date(2026, 12, 28), 30)
     bloqueos = [(e["inicio"], e["fin"]) for e in r["casas"][0]["eventos"] if e["tipo"] == "bloqueo"]
     assert bloqueos == [("2026-12-29", "2027-01-02"), ("2027-01-05", "2027-01-06"), ("2027-01-10", "2027-01-12")]
+
+
+# ---------------------------------------------------------------- foto de Zafiro PM
+
+def test_normalizar_foto_mapea_unidades_dedupe_y_reporta_lo_que_no_calza():
+    filas = [
+        ["Praia 42 · 2BR", "Sebastián Obando Paniagua", "Airbnb", "2026-12-30", "2027-01-02", ""],
+        ["Casa Lévita + Studio", "Marvin Sánchez", "Airbnb", "2027-02-19", "2027-02-21", ""],
+        ["Casa Levita", "Marvin Sánchez", "Airbnb", "2027-02-19", "2027-02-21", "Consulta (sin confirmar)"],  # repetida: gana la confirmada
+        ["Casa Levita", "Ben", "Airbnb", "2027-01-22", "2027-01-26", "Consulta (sin confirmar) · turnover el mismo día"],
+        ["Casa Calma", "Alguien", "Airbnb", "2027-01-01", "2027-01-03", ""],                          # sin equivalente
+        ["Praia 41 · 2BR", "X", "Airbnb", "2027-01-05", "2027-01-05", ""],                            # salida = entrada
+        ["Praia 41 · 2BR", "X", "Otra", "2027-01-05", "2027-01-07", ""],                              # origen desconocido
+        {"casa": "Casa Oasis Apto #2", "huesped": "Y", "origen": "Dueño", "entrada": "2026-12-29", "salida": "2026-12-30", "nota": ""},
+        ["fila corta"],
+    ]
+    r = ic.normalizar_foto(filas)
+    assert r["sin_equivalencia"] == {"Casa Calma": 1}
+    assert r["descartadas"] == 3 and r["duplicadas"] == 1
+    por_uid = {x["uid"]: x for x in r["reservas"]}
+    marvin = por_uid["zpm|levita|2027-02-19|2027-02-21"]
+    assert marvin["tipo"] == "reserva" and marvin["property_id"] == "nosara-estates"
+    assert por_uid["zpm|levita|2027-01-22|2027-01-26"]["tipo"] == "consulta"
+    assert por_uid["zpm|praia42|2026-12-30|2027-01-02"]["unit_id"] == "praia42"
+    assert por_uid["zpm|oasis2|2026-12-29|2026-12-30"]["origen"] == "Dueño"
+
+
+def test_equivalencias_apuntan_a_unidades_que_existen_en_el_panel():
+    import json, pathlib
+    ruta = pathlib.Path(__file__).resolve().parents[2] / "v2/panel/airbnb-panel-app/src/propiedades.json"
+    if not ruta.exists():
+        pytest.skip("propiedades.json del Front no está junto al Backend")
+    existentes = {(p["id"], u["id"]) for p in json.loads(ruta.read_text())["properties"] for u in p["units"]}
+    faltan = [n for n, d in ic.EQUIVALENCIAS_ZAFIRO.items() if d not in existentes]
+    assert faltan == []
+
+
+def test_fusionar_foto_ical_manda_y_la_foto_completa_lo_que_falta():
+    foto = {"capturado_en": "2026-12-31T20:41:00+00:00", "reservas": [
+        {"property_id": "praia", "unit_id": "praia42", "inicio": "2027-01-02", "fin": "2027-01-05", "tipo": "reserva",
+         "origen": "Airbnb", "huesped": "Pedro", "nota": "", "uid": "zpm|a"},
+        {"property_id": "praia", "unit_id": "praia38", "inicio": "2027-01-05", "fin": "2027-01-08", "tipo": "reserva",
+         "origen": "Airbnb", "huesped": "Hugo", "nota": "", "uid": "zpm|b"},
+        {"property_id": "praia", "unit_id": "praia38", "inicio": "2027-01-10", "fin": "2027-01-12", "tipo": "consulta",
+         "origen": "Directa", "huesped": "Ana", "nota": "Consulta (sin confirmar)", "uid": "zpm|c"},
+    ]}
+    filas = [_fila("praia", [_ev("2027-01-02", "2027-01-05", uid="ical1"),
+                             _ev("2027-01-20", "2027-01-22", "bloqueo", uid="ical2")], unit_id="praia42")]
+    fusion = ic.fusionar_foto(filas, foto)
+    assert fusion is not filas and len(fusion) == 2
+    ical = next(f for f in fusion if f["unit_id"] == "praia42")
+    assert [e.get("huesped") for e in ical["eventos"]] == ["Pedro", None]     # solo las de mismas fechas
+    solo_foto = next(f for f in fusion if f["unit_id"] == "praia38")
+    assert solo_foto["fuente"] == "zafiro" and len(solo_foto["eventos"]) == 2
+
+    nombres = {("praia", "praia42"): "Praia 42", ("praia", "praia38"): "Praia 38"}
+    r = ic.armar_multicalendario(fusion, nombres, date(2026, 12, 31), 30)
+    casas = {c["nombre"]: c for c in r["casas"]}
+    assert casas["Praia 38"]["fuente"] == "zafiro" and casas["Praia 42"]["fuente"] == "ical"
+    tipos = [(e["tipo"], e["origen"]) for e in casas["Praia 38"]["eventos"]]
+    assert tipos == [("reserva", "Airbnb"), ("consulta", "Directa")]
+
+
+def test_fusionar_sin_foto_devuelve_los_mismos_calendarios():
+    filas = [_fila("praia", [], unit_id="praia42")]
+    assert ic.fusionar_foto(filas, None) is filas
+    assert ic.fusionar_foto(filas, {"reservas": []}) is filas
+
+
+def test_cargar_foto_valida_y_guarda(monkeypatch):
+    monkeypatch.setattr(admin, "_verificar_admin_key", lambda k: None)
+    guardado = {}
+
+    async def guardar(capturado, reservas): guardado.update(capturado=capturado, n=len(reservas)); return True
+    monkeypatch.setattr(supabase_client, "guardar_foto_calendario", guardar)
+
+    for malo in ({}, {"reservas": []}, {"reservas": "x"}):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ic.cargar_foto(malo, "k"))
+        assert e.value.status_code == 400
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ic.cargar_foto({"reservas": [["Casa Calma", "A", "Airbnb", "2027-01-01", "2027-01-03", ""]]}, "k"))
+    assert e.value.status_code == 400  # nada calza con el panel
+
+    r = asyncio.run(ic.cargar_foto({"capturado_en": "2026-12-31T20:41:00Z", "reservas": [
+        ["Praia 41 · 2BR", "G", "Airbnb", "2026-12-30", "2027-01-02", ""],
+        ["Casa Calma", "A", "Airbnb", "2027-01-01", "2027-01-03", ""]]}, "k"))
+    assert r["guardadas"] == 1 and r["sin_equivalencia"] == {"Casa Calma": 1} and guardado["n"] == 1

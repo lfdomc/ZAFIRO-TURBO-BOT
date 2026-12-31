@@ -20,3 +20,14 @@ create table if not exists public.calendarios_ical (
 create index if not exists calendarios_ical_property_idx on public.calendarios_ical (property_id, unit_id);
 
 alter table public.calendarios_ical enable row level security;
+
+-- Foto de las reservas del portal de Zafiro PM (para las casas sin enlace iCal).
+-- Una sola fila (id = 1) que se reemplaza en cada carga. Contiene nombres de huéspedes:
+-- solo el backend (service role) la lee; RLS activa y sin políticas.
+create table if not exists public.calendario_foto (
+  id           int primary key check (id = 1),
+  capturado_en timestamptz not null,
+  reservas     jsonb not null default '[]'::jsonb
+);
+
+alter table public.calendario_foto enable row level security;
