@@ -258,6 +258,8 @@ EQUIVALENCIAS_ZAFIRO: dict[str, tuple[str, str]] = {
     "Volcano & Sunset Views": ("urban-escalante", "u1411"),
     "Skyhome Mountain & Park": ("qbo", "u1422"),
 }
+# Propiedades que hoy no se administran: no se leen de la foto de Zafiro PM (aunque el portal las muestre).
+PROPIEDADES_NO_ADMINISTRADAS = {"farmstay"}  # Heavenly Highlands
 ORIGENES_ZAFIRO = {"Airbnb", "Directa", "Dueño", "Booking", "VRBO"}
 MAX_FILAS_FOTO = 3000
 
@@ -281,6 +283,8 @@ def normalizar_foto(filas: list) -> dict:
         casa, huesped, origen, entrada, salida = (str(x or "").strip() for x in fila[:5])
         nota = str(fila[5] if len(fila) > 5 and fila[5] else "").strip()
         destino = EQUIVALENCIAS_ZAFIRO.get(casa)
+        if destino and destino[0] in PROPIEDADES_NO_ADMINISTRADAS:
+            continue
         if not destino:
             sin_equivalencia[casa] = sin_equivalencia.get(casa, 0) + 1
             continue
@@ -321,6 +325,8 @@ def fusionar_foto(filas: list[dict], foto: dict | None) -> list[dict]:
         return filas
     por_unidad: dict[tuple[str, str], list[dict]] = {}
     for r in foto["reservas"]:
+        if r["property_id"] in PROPIEDADES_NO_ADMINISTRADAS:  # por si la foto guardada es anterior a esta regla
+            continue
         por_unidad.setdefault((r["property_id"], r.get("unit_id") or ""), []).append(r)
     resultado = []
     con_ical = set()

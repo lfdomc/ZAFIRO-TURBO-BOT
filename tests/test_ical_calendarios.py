@@ -277,3 +277,16 @@ def test_cargar_foto_valida_y_guarda(monkeypatch):
         ["Praia 41 · 2BR", "G", "Airbnb", "2026-12-30", "2027-01-02", ""],
         ["Casa Calma", "A", "Airbnb", "2027-01-01", "2027-01-03", ""]]}, "k"))
     assert r["guardadas"] == 1 and r["sin_equivalencia"] == {"Casa Calma": 1} and guardado["n"] == 1
+
+
+def test_heavenly_highlands_no_se_administra_y_no_entra_al_calendario():
+    filas = [["Heavenly Highlands", "Ana", "Airbnb", "2027-01-01", "2027-01-03", ""],
+             ["Casa Celeste", "Luis", "Airbnb", "2027-01-05", "2027-01-07", ""]]
+    r = ic.normalizar_foto(filas)
+    assert [x["huesped"] for x in r["reservas"]] == ["Luis"]
+    assert r["sin_equivalencia"] == {}  # no es un error: simplemente no se administra
+    # una foto guardada antes de esta regla tampoco la dibuja
+    vieja = {"capturado_en": "2026-12-31T00:00:00Z", "reservas": [
+        {"property_id": "farmstay", "unit_id": "farmstay-main", "inicio": "2027-01-01", "fin": "2027-01-03", "tipo": "reserva",
+         "origen": "Airbnb", "huesped": "Ana", "nota": "", "uid": "z"}]}
+    assert ic.fusionar_foto([], vieja) == []
