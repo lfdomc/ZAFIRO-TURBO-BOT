@@ -247,12 +247,16 @@ def _restar_reservas(bloqueo: dict, reservas: list[dict]) -> list[dict]:
     return [{**bloqueo, "inicio": ini, "fin": fin} for ini, fin in tramos]
 
 
-def armar_multicalendario(filas: list[dict], nombres: dict[str, str], desde: date, dias: int) -> dict:
-    """Une los calendarios de cada casa, recorta a la ventana [desde, desde+dias) y marca
+def _clave(fila: dict) -> tuple[str, str]:
+    return (fila["property_id"], fila.get("unit_id") or "")
+
+
+def armar_multicalendario(filas: list[dict], nombres: dict[tuple[str, str], str], desde: date, dias: int) -> dict:
+    """Une los calendarios de cada unidad (clave: property_id + unit_id), recorta a la ventana [desde, desde+dias) y marca
     los días de cambio de huésped. Una reserva que cubre un bloqueo idéntico se queda sola
     (Airbnb suele repetir la misma noche como 'Reserved' y como 'Not available')."""
     hasta = desde + timedelta(days=dias)
-    por_casa: dict[str, list[dict]] = {}
+    por_casa: dict[tuple[str, str], list[dict]] = {}
     for fila in filas:
         for ev in fila.get("eventos") or []:
             try:
@@ -262,15 +266,15 @@ def armar_multicalendario(filas: list[dict], nombres: dict[str, str], desde: dat
                 continue
             if fin <= desde or ini >= hasta:
                 continue
-            por_casa.setdefault(fila["property_id"], []).append({
+            por_casa.setdefault(_clave(fila), []).append({
                 "uid": ev.get("uid"), "inicio": ev["inicio"], "fin": ev["fin"],
                 "tipo": ev.get("tipo", "reserva"), "origen": fila.get("origen", "Airbnb"),
                 "resumen": ev.get("resumen", ""), "reserva_url": ev.get("reserva_url"),
                 "telefono_ult4": ev.get("telefono_ult4"),
             })
-    estados: dict[str, dict] = {}
+    estados: dict[tuple[str, str], dict] = {}
     for fila in filas:
-        e = estados.setdefault(fila["property_id"], {"ultima_lectura": None, "errores": 0, "calendarios": 0})
+        e = estados.setdefault(_clave(fila), {"ultima_lectura": None, "errores": 0, "calendarios": 0})
         e["calendarios"] += 1
         if fila.get("ultimo_error"):
             e["errores"] += 1
@@ -278,8 +282,9 @@ def armar_multicalendario(filas: list[dict], nombres: dict[str, str], desde: dat
         if lec and (e["ultima_lectura"] is None or lec > e["ultima_lectura"]):
             e["ultima_lectura"] = lec
     casas = []
-    for pid in sorted(estados, key=lambda p: (nombres.get(p) or p).lower()):
-        evs = por_casa.get(pid, [])
+    for clave in sorted(estados, key=lambda k: (nombres.get(k) or k[1] or k[0]).lower()):
+        pid, uid = clave
+        evs = por_casa.get(clave, [])
         reservas = [e for e in evs if e["tipo"] == "reserva"]
         visibles = list(reservas)
         for b in (e for e in evs if e["tipo"] == "bloqueo"):
@@ -288,8 +293,30 @@ def armar_multicalendario(filas: list[dict], nombres: dict[str, str], desde: dat
         salidas = {r["fin"] for r in reservas}
         for r in reservas:
             r["cambio_mismo_dia"] = r["inicio"] in salidas
-        casas.append({"property_id": pid, "nombre": nombres.get(pid) or pid, "eventos": visibles, **estados[pid]})
+        casas.append({"property_id": pid, "unit_id": uid, "nombre": nombres.get(clave) or uid or pid, "eventos": visibles, **estados[clave]})
     return {"desde": desde.isoformat(), "dias": dias, "casas": casas}
+
+
+async def _unidades_de(property_id: str) -> list[str] | None:
+    """Ids de unidad de una propiedad (en el orden de la ficha). None si la propiedad no existe."""
+    for fila in await supabase_client.listar_propiedades_con_datos():
+        if fila["id"] == property_id:
+            return [u.get("id") for u in (fila.get("datos") or {}).get("units", []) or [] if u.get("id")] or [""]
+    return None
+
+
+def nombres_de_unidades(propiedades: list[dict]) -> dict[tuple[str, str], str]:
+    """{(property_id, unit_id): nombre para mostrar}. Con varias unidades se muestra el nombre
+    de la unidad (ej. 'Praia 42'); con una sola, el de la propiedad."""
+    nombres: dict[tuple[str, str], str] = {}
+    for p in propiedades:
+        unidades = [u for u in (p.get("datos") or {}).get("units", []) or [] if u.get("id")]
+        if len(unidades) > 1:
+            for u in unidades:
+                nombres[(p["id"], u["id"])] = (u.get("name") or u.get("nombre") or u["id"]).strip()
+        else:
+            nombres[(p["id"], unidades[0]["id"] if unidades else "")] = p.get("nombre") or p["id"]
+    return nombres
 
 
 # ------------------------------------------------------------
@@ -304,7 +331,7 @@ def _verificar(x_admin_key: str | None) -> None:
 def _publico(fila: dict) -> dict:
     """Fila sin el enlace completo."""
     return {
-        "id": fila["id"], "property_id": fila["property_id"], "origen": fila.get("origen"),
+        "id": fila["id"], "property_id": fila["property_id"], "unit_id": fila.get("unit_id") or "", "origen": fila.get("origen"),
         "url_enmascarada": enmascarar_url(fila["url"]), "activo": fila.get("activo", True),
         "ultima_lectura": fila.get("ultima_lectura"), "ultimo_error": fila.get("ultimo_error"),
         "eventos": len(fila.get("eventos") or []),
@@ -325,6 +352,7 @@ async def agregar(payload: dict, x_admin_key: str | None = Header(default=None))
     """Body: {property_id, url, origen?}. Guarda el enlace y lo lee de inmediato."""
     _verificar(x_admin_key)
     property_id = (payload.get("property_id") or "").strip()
+    unit_id = (payload.get("unit_id") or "").strip()
     origen = (payload.get("origen") or "Airbnb").strip()
     if not property_id:
         raise HTTPException(status_code=400, detail="Falta 'property_id'.")
@@ -334,10 +362,16 @@ async def agregar(payload: dict, x_admin_key: str | None = Header(default=None))
         url = validar_url(payload.get("url") or "")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    props = await supabase_client.listar_propiedades_resumen()
-    if property_id not in {p["id"] for p in props}:
+    unidades = await _unidades_de(property_id)
+    if unidades is None:
         raise HTTPException(status_code=404, detail="Esa casa no existe.")
-    fila = await supabase_client.crear_calendario_ical(property_id, url, origen)
+    if unit_id and unit_id not in unidades:
+        raise HTTPException(status_code=400, detail="Esa unidad no pertenece a la casa.")
+    if len(unidades) > 1 and not unit_id:
+        raise HTTPException(status_code=400, detail="Esa casa tiene varias unidades: elegí cuál.")
+    if len(unidades) == 1:
+        unit_id = unidades[0]
+    fila = await supabase_client.crear_calendario_ical(property_id, unit_id, url, origen)
     if not fila:
         raise HTTPException(status_code=500, detail="No se pudo guardar el calendario.")
     lectura = await sincronizar_calendario(fila)
@@ -386,5 +420,5 @@ async def multicalendario(
     filas = await supabase_client.listar_calendarios_ical(solo_activos=True)
     if filas is None:
         raise HTTPException(status_code=502, detail="No se pudieron leer los calendarios.")
-    props = await supabase_client.listar_propiedades_resumen()
-    return armar_multicalendario(filas, {p["id"]: p["nombre"] for p in props}, inicio, dias)
+    props = await supabase_client.listar_propiedades_con_datos()
+    return armar_multicalendario(filas, nombres_de_unidades(props), inicio, dias)

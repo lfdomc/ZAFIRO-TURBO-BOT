@@ -1566,14 +1566,14 @@ async def listar_calendarios_ical(solo_activos: bool = False) -> list[dict] | No
         return None
 
 
-async def crear_calendario_ical(property_id: str, url: str, origen: str) -> dict | None:
+async def crear_calendario_ical(property_id: str, unit_id: str, url: str, origen: str) -> dict | None:
     """Crea (o devuelve, si el mismo enlace ya estaba para esa casa) el calendario."""
     headers = {**_headers(), "Prefer": "return=representation,resolution=ignore-duplicates"}
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(
-                f"{_base_url()}/rest/v1/calendarios_ical?on_conflict=property_id,url",
-                json={"property_id": property_id, "url": url, "origen": origen},
+                f"{_base_url()}/rest/v1/calendarios_ical?on_conflict=property_id,unit_id,url",
+                json={"property_id": property_id, "unit_id": unit_id, "url": url, "origen": origen},
                 headers=headers,
             )
             if resp.status_code in (200, 201):
@@ -1582,7 +1582,7 @@ async def crear_calendario_ical(property_id: str, url: str, origen: str) -> dict
                     return filas[0]
             existente = await client.get(
                 f"{_base_url()}/rest/v1/calendarios_ical?property_id=eq.{quote(property_id, safe='')}"
-                f"&url=eq.{quote(url, safe='')}&select=*",
+                f"&unit_id=eq.{quote(unit_id, safe='')}&url=eq.{quote(url, safe='')}&select=*",
                 headers=_headers(),
             )
             if existente.status_code == 200 and existente.json():

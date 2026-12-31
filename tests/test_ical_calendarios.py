@@ -60,8 +60,8 @@ def test_enmascarar_no_expone_el_token():
     assert "5a47d70223b94ad4a40834b52e9556be" not in m and m.startswith("www.airbnb.com/")
 
 
-def _fila(pid, eventos, origen="Airbnb", error=None, lectura="2026-12-31T20:00:00+00:00"):
-    return {"id": 1, "property_id": pid, "origen": origen, "eventos": eventos,
+def _fila(pid, eventos, origen="Airbnb", error=None, lectura="2026-12-31T20:00:00+00:00", unit_id=""):
+    return {"id": 1, "property_id": pid, "unit_id": unit_id, "origen": origen, "eventos": eventos,
             "ultimo_error": error, "ultima_lectura": lectura}
 
 
@@ -77,7 +77,7 @@ def test_multicalendario_recorta_ventana_oculta_bloqueo_repetido_y_marca_cambio(
         _ev("2027-03-12", "2027-03-15", "bloqueo", uid="d"),   # fuera de la ventana de 30 días
         _ev("2026-11-01", "2026-11-05", uid="e"),              # pasado
     ])]
-    r = ic.armar_multicalendario(filas, {"maramar": "Casa Paradise Maramar"}, date(2026, 12, 29), 30)
+    r = ic.armar_multicalendario(filas, {("maramar", ""): "Casa Paradise Maramar"}, date(2026, 12, 29), 30)
     casa = r["casas"][0]
     assert casa["nombre"] == "Casa Paradise Maramar"
     assert [e["uid"] for e in casa["eventos"]] == ["a", "b"]
@@ -124,21 +124,60 @@ def test_sincronizar_calendario_con_fallo_conserva_eventos(monkeypatch):
     assert "eventos" not in guardado and "403" in guardado["ultimo_error"]
 
 
-def test_agregar_rechaza_url_http_y_casa_inexistente(monkeypatch):
+def _props():
+    return [
+        {"id": "maramar", "nombre": "Casa Paradise Maramar", "datos": {"units": [{"id": "m1"}]}},
+        {"id": "praia", "nombre": "Casa Praia", "datos": {"units": [{"id": "praia41", "name": "Praia 41"}, {"id": "praia42", "name": "Praia 42"}]}},
+        {"id": "sinunidades", "nombre": "Sin unidades", "datos": {}},
+    ]
+
+
+def test_agregar_rechaza_url_http_casa_inexistente_y_unidad_invalida(monkeypatch):
     monkeypatch.setattr(admin, "_verificar_admin_key", lambda k: None)
 
-    async def props(): return [{"id": "maramar", "nombre": "Casa Paradise Maramar"}]
-    monkeypatch.setattr(supabase_client, "listar_propiedades_resumen", props)
+    async def props(): return _props()
+    monkeypatch.setattr(supabase_client, "listar_propiedades_con_datos", props)
 
-    with pytest.raises(HTTPException) as e:
-        asyncio.run(ic.agregar({"property_id": "maramar", "url": "http://a.com/x.ics"}, "k"))
-    assert e.value.status_code == 400
-    with pytest.raises(HTTPException) as e:
-        asyncio.run(ic.agregar({"property_id": "otra", "url": "https://a.com/x.ics"}, "k"))
-    assert e.value.status_code == 404
-    with pytest.raises(HTTPException) as e:
-        asyncio.run(ic.agregar({"property_id": "maramar", "url": "https://a.com/x.ics", "origen": "Zzz"}, "k"))
-    assert e.value.status_code == 400
+    def llamar(payload):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ic.agregar(payload, "k"))
+        return e.value.status_code
+
+    assert llamar({"property_id": "maramar", "url": "http://a.com/x.ics"}) == 400
+    assert llamar({"property_id": "otra", "url": "https://a.com/x.ics"}) == 404
+    assert llamar({"property_id": "maramar", "url": "https://a.com/x.ics", "origen": "Zzz"}) == 400
+    assert llamar({"property_id": "praia", "url": "https://a.com/x.ics"}) == 400                       # falta unidad
+    assert llamar({"property_id": "praia", "unit_id": "praia99", "url": "https://a.com/x.ics"}) == 400  # unidad ajena
+
+
+def test_agregar_asigna_la_unica_unidad_y_guarda_la_elegida(monkeypatch):
+    monkeypatch.setattr(admin, "_verificar_admin_key", lambda k: None)
+    creados = []
+
+    async def props(): return _props()
+    async def crear(pid, uid, url, origen):
+        creados.append((pid, uid)); return {"id": len(creados), "property_id": pid, "unit_id": uid, "url": url, "origen": origen, "eventos": []}
+    async def sincronizar(fila): return {"ok": True, "eventos": 0, "error": None}
+    async def listar(solo_activos=False): return []
+    monkeypatch.setattr(supabase_client, "listar_propiedades_con_datos", props)
+    monkeypatch.setattr(supabase_client, "crear_calendario_ical", crear)
+    monkeypatch.setattr(supabase_client, "listar_calendarios_ical", listar)
+    monkeypatch.setattr(ic, "sincronizar_calendario", sincronizar)
+    asyncio.run(ic.agregar({"property_id": "maramar", "url": "https://a.com/x.ics"}, "k"))
+    asyncio.run(ic.agregar({"property_id": "praia", "unit_id": "praia42", "url": "https://a.com/y.ics"}, "k"))
+    asyncio.run(ic.agregar({"property_id": "sinunidades", "url": "https://a.com/z.ics"}, "k"))
+    assert creados == [("maramar", "m1"), ("praia", "praia42"), ("sinunidades", "")]
+
+
+def test_unidades_de_la_misma_propiedad_son_filas_separadas():
+    filas = [
+        _fila("praia", [_ev("2027-01-02", "2027-01-05", uid="a")], unit_id="praia41"),
+        {**_fila("praia", [_ev("2027-01-02", "2027-01-05", uid="b")], unit_id="praia42"), "id": 2},
+    ]
+    nombres = ic.nombres_de_unidades(_props())
+    r = ic.armar_multicalendario(filas, nombres, date(2026, 12, 31), 30)
+    assert [c["nombre"] for c in r["casas"]] == ["Praia 41", "Praia 42"]
+    assert all(len(c["eventos"]) == 1 for c in r["casas"])
 
 
 def test_bloqueo_se_recorta_alrededor_de_reservas_de_otro_anuncio():
