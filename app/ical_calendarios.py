@@ -228,6 +228,25 @@ def iniciar_bucle() -> None:
 # Armado del multicalendario
 # ------------------------------------------------------------
 
+def _restar_reservas(bloqueo: dict, reservas: list[dict]) -> list[dict]:
+    """Quita de un bloqueo los días ya cubiertos por reservas. Dos anuncios de la misma casa
+    (por ejemplo, 6 y 8 personas) se bloquean entre sí: la reserva de uno aparece como
+    'Not available' en el otro. Devuelve 0, 1 o más tramos del bloqueo que quedan libres."""
+    tramos = [(bloqueo["inicio"], bloqueo["fin"])]
+    for r in sorted(reservas, key=lambda x: x["inicio"]):
+        siguiente = []
+        for ini, fin in tramos:
+            if r["fin"] <= ini or r["inicio"] >= fin:
+                siguiente.append((ini, fin))
+                continue
+            if ini < r["inicio"]:
+                siguiente.append((ini, r["inicio"]))
+            if r["fin"] < fin:
+                siguiente.append((r["fin"], fin))
+        tramos = siguiente
+    return [{**bloqueo, "inicio": ini, "fin": fin} for ini, fin in tramos]
+
+
 def armar_multicalendario(filas: list[dict], nombres: dict[str, str], desde: date, dias: int) -> dict:
     """Une los calendarios de cada casa, recorta a la ventana [desde, desde+dias) y marca
     los días de cambio de huésped. Una reserva que cubre un bloqueo idéntico se queda sola
@@ -264,8 +283,7 @@ def armar_multicalendario(filas: list[dict], nombres: dict[str, str], desde: dat
         reservas = [e for e in evs if e["tipo"] == "reserva"]
         visibles = list(reservas)
         for b in (e for e in evs if e["tipo"] == "bloqueo"):
-            if not any(r["inicio"] <= b["inicio"] and r["fin"] >= b["fin"] for r in reservas):
-                visibles.append(b)
+            visibles.extend(_restar_reservas(b, reservas))
         visibles.sort(key=lambda e: (e["inicio"], e["fin"]))
         salidas = {r["fin"] for r in reservas}
         for r in reservas:

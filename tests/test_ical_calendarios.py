@@ -139,3 +139,14 @@ def test_agregar_rechaza_url_http_y_casa_inexistente(monkeypatch):
     with pytest.raises(HTTPException) as e:
         asyncio.run(ic.agregar({"property_id": "maramar", "url": "https://a.com/x.ics", "origen": "Zzz"}, "k"))
     assert e.value.status_code == 400
+
+
+def test_bloqueo_se_recorta_alrededor_de_reservas_de_otro_anuncio():
+    # Levita 6 y 8 personas comparten casa: la reserva de uno es bloqueo en el otro.
+    filas = [
+        _fila("levita", [_ev("2027-01-02", "2027-01-05", uid="r6"), _ev("2027-01-06", "2027-01-10", uid="r6b")]),
+        {**_fila("levita", [_ev("2026-12-29", "2027-01-12", "bloqueo", uid="b8")], origen="Airbnb"), "id": 2},
+    ]
+    r = ic.armar_multicalendario(filas, {}, date(2026, 12, 28), 30)
+    bloqueos = [(e["inicio"], e["fin"]) for e in r["casas"][0]["eventos"] if e["tipo"] == "bloqueo"]
+    assert bloqueos == [("2026-12-29", "2027-01-02"), ("2027-01-05", "2027-01-06"), ("2027-01-10", "2027-01-12")]
