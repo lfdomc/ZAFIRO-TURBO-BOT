@@ -385,3 +385,49 @@ def test_sincronizar_guarda_solo_eventos_vigentes_y_limpia_marcas(monkeypatch):
     monkeypatch.setattr(supabase_client, "borrar_entradas_hechas_antes", borrar)
     asyncio.run(ic.sincronizar_todos())
     assert limpiezas == ["2027-02-22"]
+
+
+def test_flujo_en_vivo_avisa_solo_cuando_hay_cambio_y_se_limpia_al_cerrar():
+    async def caso():
+        flujo = ic._flujo_eventos(espera=0.05)
+        assert await flujo.__anext__() == "retry: 3000\n\n"
+        assert len(ic._suscriptores) == 1  # ya está suscrito cuando avisa que conectó
+        ic._difundir({"clave": "k", "hecha": True})
+        assert await flujo.__anext__() == 'data: {"clave": "k", "hecha": true}\n\n'
+        assert await flujo.__anext__() == ": ping\n\n"  # sin cambios solo hay latido
+        await flujo.aclose()
+        assert len(ic._suscriptores) == 0
+
+    asyncio.run(caso())
+
+
+def test_marcar_difunde_el_cambio_a_los_navegadores_conectados(monkeypatch):
+    monkeypatch.setattr(admin, "_verificar_admin_key", lambda k: None)
+
+    async def marcar(clave, dia, hecha):
+        return True
+
+    async def limpiar(dia):
+        return None
+
+    monkeypatch.setattr(supabase_client, "marcar_entrada_hecha", marcar)
+    monkeypatch.setattr(supabase_client, "borrar_entradas_hechas_antes", limpiar)
+
+    async def caso():
+        flujo = ic._flujo_eventos(espera=1)
+        await flujo.__anext__()
+        await ic.marcar_entrada({"clave": "2027-01-03|praia|praia38|2027-01-05", "hecha": False}, "k")
+        msg = await flujo.__anext__()
+        await flujo.aclose()
+        return msg
+
+    assert asyncio.run(caso()) == 'data: {"clave": "2027-01-03|praia|praia38|2027-01-05", "hecha": false}\n\n'
+
+
+def test_flujo_rechaza_mas_conexiones_del_maximo(monkeypatch):
+    monkeypatch.setattr(admin, "_verificar_admin_key", lambda k: None)
+    llenas = {asyncio.Queue() for _ in range(ic.MAX_SUSCRIPTORES)}
+    monkeypatch.setattr(ic, "_suscriptores", llenas)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ic.eventos_entradas("k"))
+    assert e.value.status_code == 503

@@ -16,6 +16,7 @@ endpoints exigen X-Admin-Key y nunca lo devuelven completo (solo una versión en
 """
 import asyncio
 import ipaddress
+import json
 import logging
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -23,6 +24,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi.responses import StreamingResponse
 
 from app import supabase_client
 
@@ -610,6 +612,49 @@ def _validar_clave_entrada(clave: object) -> str:
     return dia
 
 
+# Avisos en vivo: cada navegador abierto mantiene una conexión (Server-Sent Events) y recibe un mensaje
+# solo cuando alguien marca o desmarca una entrada. Es en memoria: sirve con una sola instancia del servidor
+# (si hubiera varias, el navegador igual se corrige al reconectar, porque vuelve a leer la lista completa).
+MAX_SUSCRIPTORES = 30
+PING_SEGUNDOS = 20.0  # mensaje vacío para que el proxy no cierre la conexión por inactividad
+_suscriptores: set[asyncio.Queue] = set()
+
+
+def _difundir(evento: dict) -> None:
+    for cola in list(_suscriptores):
+        try:
+            cola.put_nowait(evento)
+        except asyncio.QueueFull:
+            _suscriptores.discard(cola)  # cliente atascado: se desconecta y al reconectar relee la lista
+
+
+async def _flujo_eventos(espera: float = PING_SEGUNDOS):
+    cola: asyncio.Queue = asyncio.Queue(maxsize=100)
+    _suscriptores.add(cola)  # primero se suscribe y recién después avisa "conectado": así no se pierde ningún cambio
+    try:
+        yield "retry: 3000\n\n"
+        while True:
+            try:
+                evento = await asyncio.wait_for(cola.get(), timeout=espera)
+                yield f"data: {json.dumps(evento)}\n\n"
+            except asyncio.TimeoutError:
+                yield ": ping\n\n"
+    finally:
+        _suscriptores.discard(cola)
+
+
+@router.get("/admin/entradas-hechas/eventos")
+async def eventos_entradas(x_admin_key: str | None = Header(default=None)):
+    """Flujo de eventos en vivo: {clave, hecha} cada vez que alguien marca o desmarca una entrada."""
+    _verificar(x_admin_key)
+    if len(_suscriptores) >= MAX_SUSCRIPTORES:
+        raise HTTPException(status_code=503, detail="Demasiadas conexiones abiertas.")
+    return StreamingResponse(
+        _flujo_eventos(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
+
+
 @router.get("/admin/entradas-hechas")
 async def listar_entradas_hechas(desde: str = Query(..., description="YYYY-MM-DD"), x_admin_key: str | None = Header(default=None)):
     _verificar(x_admin_key)
@@ -634,6 +679,7 @@ async def marcar_entrada(payload: dict, x_admin_key: str | None = Header(default
         raise HTTPException(status_code=400, detail="Falta 'hecha' (true o false).")
     if not await supabase_client.marcar_entrada_hecha(clave, dia, hecha):
         raise HTTPException(status_code=502, detail="No se pudo guardar la marca.")
+    _difundir({"clave": clave, "hecha": hecha})
     if hecha:  # limpieza barata: solo al marcar, para que la tabla no crezca
         await supabase_client.borrar_entradas_hechas_antes((_hoy() - timedelta(days=DIAS_CONSERVAR)).isoformat())
     return {"clave": clave, "hecha": hecha}
