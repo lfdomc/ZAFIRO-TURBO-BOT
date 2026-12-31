@@ -1,0 +1,372 @@
+"""
+Multicalendario de reservas a partir de enlaces iCal (Airbnb, Booking, VRBO...).
+
+Cada casa puede tener uno o más enlaces iCal guardados en `calendarios_ical`. El backend
+los lee cada pocas horas (y con el botón "Actualizar ahora"), normaliza los eventos y el
+panel los dibuja en una sola vista: una fila por casa.
+
+Qué trae un iCal de Airbnb (y qué no):
+  - "Reserved"               -> reserva confirmada. La descripción trae el enlace a la
+                                reserva y los últimos 4 dígitos del teléfono. NO trae el nombre.
+  - "Airbnb (Not available)" -> bloqueo (dueño, otra plataforma, reglas de anticipación...).
+  - DTEND es exclusivo: la salida es el día de DTEND (una noche = DTSTART d, DTEND d+1).
+
+Seguridad: el enlace es una llave de lectura del calendario. Vive solo en esta tabla, los
+endpoints exigen X-Admin-Key y nunca lo devuelven completo (solo una versión enmascarada).
+"""
+import asyncio
+import ipaddress
+import logging
+import re
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import APIRouter, Header, HTTPException, Query
+
+from app import supabase_client
+
+logger = logging.getLogger("ical_calendarios")
+router = APIRouter()
+
+INTERVALO_HORAS = 3
+MAX_BYTES = 2_000_000
+ORIGENES_VALIDOS = {"Airbnb", "Booking", "VRBO", "Directa", "Otro"}
+
+_estado: dict = {"corriendo": False, "total": 0, "hechos": 0, "con_error": 0, "terminado_en": None}
+_tarea_bucle: asyncio.Task | None = None
+
+
+# ------------------------------------------------------------
+# Parser iCal (solo lo que hace falta: VEVENT con fechas, resumen, uid, descripción)
+# ------------------------------------------------------------
+
+def _desdoblar(texto: str) -> list[str]:
+    """RFC 5545: una línea que empieza con espacio o tab continúa la anterior."""
+    lineas: list[str] = []
+    for cruda in texto.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if cruda[:1] in (" ", "\t") and lineas:
+            lineas[-1] += cruda[1:]
+        else:
+            lineas.append(cruda)
+    return lineas
+
+
+def _desescapar(valor: str) -> str:
+    return (valor.replace("\\n", "\n").replace("\\N", "\n")
+            .replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\"))
+
+
+def _fecha(valor: str) -> str | None:
+    """'20261230' o '20261230T150000Z' -> '2026-12-30'. None si no se entiende."""
+    m = re.match(r"^(\d{4})(\d{2})(\d{2})", valor.strip())
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+        return None
+
+
+def _clasificar(resumen: str) -> str:
+    r = (resumen or "").lower()
+    if "not available" in r or "blocked" in r or "closed" in r or "bloque" in r:
+        return "bloqueo"
+    return "reserva"
+
+
+def parsear_ical(texto: str) -> list[dict]:
+    """Devuelve eventos normalizados: {uid, inicio, fin, tipo, resumen, reserva_url, telefono_ult4}.
+    `fin` es la fecha de salida (exclusiva, como en iCal). Ignora eventos sin fechas válidas."""
+    eventos: list[dict] = []
+    actual: dict | None = None
+    for linea in _desdoblar(texto):
+        if linea.strip().upper() == "BEGIN:VEVENT":
+            actual = {}
+            continue
+        if linea.strip().upper() == "END:VEVENT":
+            if actual is not None:
+                ev = _normalizar_evento(actual)
+                if ev:
+                    eventos.append(ev)
+            actual = None
+            continue
+        if actual is None or ":" not in linea:
+            continue
+        clave, valor = linea.split(":", 1)
+        nombre = clave.split(";", 1)[0].upper()
+        if nombre in ("DTSTART", "DTEND", "SUMMARY", "UID", "DESCRIPTION"):
+            actual[nombre] = valor
+    return eventos
+
+
+def _normalizar_evento(crudo: dict) -> dict | None:
+    inicio = _fecha(crudo.get("DTSTART", ""))
+    if not inicio:
+        return None
+    fin = _fecha(crudo.get("DTEND", ""))
+    if not fin or fin <= inicio:
+        fin = (date.fromisoformat(inicio) + timedelta(days=1)).isoformat()
+    resumen = _desescapar(crudo.get("SUMMARY", "")).strip()
+    descripcion = _desescapar(crudo.get("DESCRIPTION", ""))
+    url = re.search(r"https?://\S+", descripcion)
+    tel = re.search(r"Last 4 Digits\)\s*:\s*(\d{4})", descripcion)
+    return {
+        "uid": crudo.get("UID", "").strip() or f"{inicio}_{fin}_{resumen}",
+        "inicio": inicio,
+        "fin": fin,
+        "tipo": _clasificar(resumen),
+        "resumen": resumen,
+        "reserva_url": url.group(0).rstrip(".,;") if url else None,
+        "telefono_ult4": tel.group(1) if tel else None,
+    }
+
+
+# ------------------------------------------------------------
+# Validación del enlace (evita que el backend lea direcciones internas)
+# ------------------------------------------------------------
+
+def validar_url(url: str) -> str:
+    """Devuelve la URL limpia o levanta ValueError con el motivo."""
+    url = (url or "").strip()
+    p = urlparse(url)
+    if p.scheme != "https" or not p.hostname:
+        raise ValueError("El enlace debe empezar con https://")
+    host = p.hostname.lower()
+    if host == "localhost" or host.endswith((".local", ".internal", ".localhost")) or "." not in host:
+        raise ValueError("Ese enlace no es una dirección pública.")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        raise ValueError("Usá el enlace con nombre de sitio, no una dirección IP.")
+    return url
+
+
+def enmascarar_url(url: str) -> str:
+    p = urlparse(url)
+    ruta = p.path or ""
+    cola = ruta[-6:] if len(ruta) > 6 else ruta
+    return f"{p.hostname}/…{cola}"
+
+
+# ------------------------------------------------------------
+# Lectura y sincronización
+# ------------------------------------------------------------
+
+async def _descargar(url: str) -> str:
+    async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, max_redirects=3) as client:
+        resp = await client.get(url, headers={"User-Agent": "ZafiroCalendarSync/1.0"})
+    if resp.status_code != 200:
+        raise RuntimeError(f"El sitio respondió HTTP {resp.status_code}")
+    if len(resp.content) > MAX_BYTES:
+        raise RuntimeError("El calendario es demasiado grande.")
+    texto = resp.text
+    if "BEGIN:VCALENDAR" not in texto.upper():
+        raise RuntimeError("El enlace no devolvió un calendario iCal.")
+    return texto
+
+
+async def sincronizar_calendario(fila: dict) -> dict:
+    """Lee un calendario y guarda el resultado. Si falla, conserva los eventos anteriores
+    y deja el motivo en `ultimo_error`. Devuelve {'ok': bool, 'eventos': n, 'error': str|None}."""
+    ahora = datetime.now(timezone.utc).isoformat()
+    try:
+        eventos = parsear_ical(await _descargar(fila["url"]))
+    except Exception as e:
+        motivo = str(e)[:300] or e.__class__.__name__
+        logger.warning(f"No se pudo leer el calendario {fila.get('id')}: {motivo}")
+        await supabase_client.actualizar_calendario_ical(fila["id"], {"ultimo_error": motivo, "ultima_lectura": ahora})
+        return {"ok": False, "eventos": len(fila.get("eventos") or []), "error": motivo}
+    await supabase_client.actualizar_calendario_ical(
+        fila["id"], {"eventos": eventos, "ultima_lectura": ahora, "ultimo_error": None},
+    )
+    return {"ok": True, "eventos": len(eventos), "error": None}
+
+
+async def sincronizar_todos() -> dict:
+    """Lee todos los calendarios activos (de a uno, para no saturar al sitio)."""
+    if _estado["corriendo"]:
+        return dict(_estado)
+    _estado.update(corriendo=True, total=0, hechos=0, con_error=0)
+    try:
+        filas = await supabase_client.listar_calendarios_ical(solo_activos=True) or []
+        _estado["total"] = len(filas)
+        for fila in filas:
+            r = await sincronizar_calendario(fila)
+            _estado["hechos"] += 1
+            if not r["ok"]:
+                _estado["con_error"] += 1
+            await asyncio.sleep(0.5)
+    except Exception as e:
+        logger.error(f"Fallo sincronizando calendarios: {e}")
+    finally:
+        _estado["corriendo"] = False
+        _estado["terminado_en"] = datetime.now(timezone.utc).isoformat()
+    return dict(_estado)
+
+
+async def _bucle():
+    await asyncio.sleep(60)  # deja que el arranque termine antes de la primera lectura
+    while True:
+        try:
+            await sincronizar_todos()
+        except Exception as e:
+            logger.error(f"Fallo en el ciclo de calendarios: {e}")
+        await asyncio.sleep(INTERVALO_HORAS * 3600)
+
+
+def iniciar_bucle() -> None:
+    """Se llama una vez al arrancar el servidor."""
+    global _tarea_bucle
+    if _tarea_bucle is None or _tarea_bucle.done():
+        _tarea_bucle = asyncio.get_running_loop().create_task(_bucle())
+
+
+# ------------------------------------------------------------
+# Armado del multicalendario
+# ------------------------------------------------------------
+
+def armar_multicalendario(filas: list[dict], nombres: dict[str, str], desde: date, dias: int) -> dict:
+    """Une los calendarios de cada casa, recorta a la ventana [desde, desde+dias) y marca
+    los días de cambio de huésped. Una reserva que cubre un bloqueo idéntico se queda sola
+    (Airbnb suele repetir la misma noche como 'Reserved' y como 'Not available')."""
+    hasta = desde + timedelta(days=dias)
+    por_casa: dict[str, list[dict]] = {}
+    for fila in filas:
+        for ev in fila.get("eventos") or []:
+            try:
+                ini = date.fromisoformat(ev["inicio"])
+                fin = date.fromisoformat(ev["fin"])
+            except (KeyError, ValueError):
+                continue
+            if fin <= desde or ini >= hasta:
+                continue
+            por_casa.setdefault(fila["property_id"], []).append({
+                "uid": ev.get("uid"), "inicio": ev["inicio"], "fin": ev["fin"],
+                "tipo": ev.get("tipo", "reserva"), "origen": fila.get("origen", "Airbnb"),
+                "resumen": ev.get("resumen", ""), "reserva_url": ev.get("reserva_url"),
+                "telefono_ult4": ev.get("telefono_ult4"),
+            })
+    estados: dict[str, dict] = {}
+    for fila in filas:
+        e = estados.setdefault(fila["property_id"], {"ultima_lectura": None, "errores": 0, "calendarios": 0})
+        e["calendarios"] += 1
+        if fila.get("ultimo_error"):
+            e["errores"] += 1
+        lec = fila.get("ultima_lectura")
+        if lec and (e["ultima_lectura"] is None or lec > e["ultima_lectura"]):
+            e["ultima_lectura"] = lec
+    casas = []
+    for pid in sorted(estados, key=lambda p: (nombres.get(p) or p).lower()):
+        evs = por_casa.get(pid, [])
+        reservas = [e for e in evs if e["tipo"] == "reserva"]
+        visibles = list(reservas)
+        for b in (e for e in evs if e["tipo"] == "bloqueo"):
+            if not any(r["inicio"] <= b["inicio"] and r["fin"] >= b["fin"] for r in reservas):
+                visibles.append(b)
+        visibles.sort(key=lambda e: (e["inicio"], e["fin"]))
+        salidas = {r["fin"] for r in reservas}
+        for r in reservas:
+            r["cambio_mismo_dia"] = r["inicio"] in salidas
+        casas.append({"property_id": pid, "nombre": nombres.get(pid) or pid, "eventos": visibles, **estados[pid]})
+    return {"desde": desde.isoformat(), "dias": dias, "casas": casas}
+
+
+# ------------------------------------------------------------
+# Endpoints
+# ------------------------------------------------------------
+
+def _verificar(x_admin_key: str | None) -> None:
+    from app.admin import _verificar_admin_key  # import tardío: evita ciclos con admin
+    _verificar_admin_key(x_admin_key)
+
+
+def _publico(fila: dict) -> dict:
+    """Fila sin el enlace completo."""
+    return {
+        "id": fila["id"], "property_id": fila["property_id"], "origen": fila.get("origen"),
+        "url_enmascarada": enmascarar_url(fila["url"]), "activo": fila.get("activo", True),
+        "ultima_lectura": fila.get("ultima_lectura"), "ultimo_error": fila.get("ultimo_error"),
+        "eventos": len(fila.get("eventos") or []),
+    }
+
+
+@router.get("/admin/calendarios")
+async def listar(x_admin_key: str | None = Header(default=None)):
+    _verificar(x_admin_key)
+    filas = await supabase_client.listar_calendarios_ical()
+    if filas is None:
+        raise HTTPException(status_code=502, detail="No se pudieron leer los calendarios.")
+    return {"calendarios": [_publico(f) for f in filas], "sincronizacion": dict(_estado)}
+
+
+@router.post("/admin/calendarios")
+async def agregar(payload: dict, x_admin_key: str | None = Header(default=None)):
+    """Body: {property_id, url, origen?}. Guarda el enlace y lo lee de inmediato."""
+    _verificar(x_admin_key)
+    property_id = (payload.get("property_id") or "").strip()
+    origen = (payload.get("origen") or "Airbnb").strip()
+    if not property_id:
+        raise HTTPException(status_code=400, detail="Falta 'property_id'.")
+    if origen not in ORIGENES_VALIDOS:
+        raise HTTPException(status_code=400, detail=f"'origen' debe ser uno de: {', '.join(sorted(ORIGENES_VALIDOS))}.")
+    try:
+        url = validar_url(payload.get("url") or "")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    props = await supabase_client.listar_propiedades_resumen()
+    if property_id not in {p["id"] for p in props}:
+        raise HTTPException(status_code=404, detail="Esa casa no existe.")
+    fila = await supabase_client.crear_calendario_ical(property_id, url, origen)
+    if not fila:
+        raise HTTPException(status_code=500, detail="No se pudo guardar el calendario.")
+    lectura = await sincronizar_calendario(fila)
+    fila = next((f for f in (await supabase_client.listar_calendarios_ical() or []) if f["id"] == fila["id"]), fila)
+    return {"calendario": _publico(fila), "lectura": lectura}
+
+
+@router.delete("/admin/calendarios/{calendario_id}")
+async def borrar(calendario_id: int, x_admin_key: str | None = Header(default=None)):
+    _verificar(x_admin_key)
+    filas = await supabase_client.listar_calendarios_ical() or []
+    if calendario_id not in {f["id"] for f in filas}:
+        raise HTTPException(status_code=404, detail="Calendario no encontrado.")
+    if not await supabase_client.borrar_calendario_ical(calendario_id):
+        raise HTTPException(status_code=500, detail="No se pudo borrar el calendario.")
+    return {"ok": True}
+
+
+@router.post("/admin/calendarios/sincronizar")
+async def sincronizar(x_admin_key: str | None = Header(default=None)):
+    """Botón 'Actualizar ahora': lee todos los calendarios en segundo plano."""
+    _verificar(x_admin_key)
+    if _estado["corriendo"]:
+        raise HTTPException(status_code=409, detail="Ya hay una lectura en curso.")
+    asyncio.get_running_loop().create_task(sincronizar_todos())
+    return {**_estado, "corriendo": True}
+
+
+@router.get("/admin/calendarios/estado")
+async def estado(x_admin_key: str | None = Header(default=None)):
+    _verificar(x_admin_key)
+    return dict(_estado)
+
+
+@router.get("/admin/multicalendario")
+async def multicalendario(
+    desde: str | None = Query(None, description="YYYY-MM-DD; por defecto, 3 días atrás"),
+    dias: int = Query(60, ge=7, le=180),
+    x_admin_key: str | None = Header(default=None),
+):
+    _verificar(x_admin_key)
+    try:
+        inicio = date.fromisoformat(desde) if desde else date.today() - timedelta(days=3)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="'desde' debe ser YYYY-MM-DD.")
+    filas = await supabase_client.listar_calendarios_ical(solo_activos=True)
+    if filas is None:
+        raise HTTPException(status_code=502, detail="No se pudieron leer los calendarios.")
+    props = await supabase_client.listar_propiedades_resumen()
+    return armar_multicalendario(filas, {p["id"]: p["nombre"] for p in props}, inicio, dias)

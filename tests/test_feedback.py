@@ -308,3 +308,19 @@ def test_borrar_feedback_borra_y_responde_404_si_no_existe(monkeypatch):
     with pytest.raises(HTTPException) as e:
         asyncio.run(feedback.borrar_feedback(8, "k"))
     assert e.value.status_code == 404 and borrados == [7, 8]
+
+
+def test_limpieza_de_buenas_corre_como_maximo_cada_6_horas(monkeypatch):
+    monkeypatch.setattr(feedback, "_ultima_limpieza", None)
+    llamadas = []
+
+    async def vaciar(antes_de):
+        llamadas.append(antes_de)
+        return 2
+
+    monkeypatch.setattr(supabase_client, "vaciar_buenas_antiguas", vaciar)
+    asyncio.run(feedback._limpiar_buenas_si_toca())
+    asyncio.run(feedback._limpiar_buenas_si_toca())
+    assert len(llamadas) == 1
+    assert (datetime.now(timezone.utc) - llamadas[0]).days == feedback.DIAS_BUENAS_VISIBLES - 1 or \
+        (datetime.now(timezone.utc) - llamadas[0]).days == feedback.DIAS_BUENAS_VISIBLES

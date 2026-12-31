@@ -272,9 +272,28 @@ async def _nombres_propiedad() -> dict[str, str]:
 # Endpoints del panel (sección Retroalimentación)
 # ------------------------------------------------------------
 
+DIAS_BUENAS_VISIBLES = 7
+_ultima_limpieza: datetime | None = None
+
+
+async def _limpiar_buenas_si_toca() -> None:
+    """Las respuestas buenas no hay que trabajarlas: pasados 7 días se les quita el
+    texto y salen de la lista 'Buenas', pero siguen contando en el resumen y los
+    gráficos. Corre al abrir la sección, como máximo una vez cada 6 horas."""
+    global _ultima_limpieza
+    ahora = datetime.now(timezone.utc)
+    if _ultima_limpieza and ahora - _ultima_limpieza < timedelta(hours=6):
+        return
+    _ultima_limpieza = ahora
+    vaciadas = await supabase_client.vaciar_buenas_antiguas(ahora - timedelta(days=DIAS_BUENAS_VISIBLES))
+    if vaciadas:
+        logger.info(f"Se vació el texto de {vaciadas} respuestas buenas de más de {DIAS_BUENAS_VISIBLES} días.")
+
+
 @router.get("/feedback/resumen")
 async def resumen(dias: int = Query(30, ge=1, le=180), x_admin_key: str | None = Header(default=None)):
     _verificar_admin_key(x_admin_key)
+    await _limpiar_buenas_si_toca()
     ahora = datetime.now(timezone.utc)
     filas = await supabase_client.listar_feedback(
         _inicio_periodo(dias, ahora), columnas="creado_en,calificacion,motivo,property_id,estado", limite=20000,
@@ -291,7 +310,8 @@ async def lista(
     x_admin_key: str | None = Header(default=None),
 ):
     _verificar_admin_key(x_admin_key)
-    filtros = ""
+    await _limpiar_buenas_si_toca()
+    filtros = "&pregunta=neq."  # las buenas ya vaciadas no se listan
     if calificacion != "todas":
         filtros += f"&calificacion=eq.{calificacion}"
     if estado != "todas":

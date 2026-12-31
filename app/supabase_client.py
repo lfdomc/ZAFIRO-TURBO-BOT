@@ -1328,6 +1328,26 @@ async def actualizar_feedback(feedback_id: int, campos: dict, solo_sin_calificar
     return False
 
 
+async def vaciar_buenas_antiguas(antes_de: datetime) -> int:
+    """Quita el texto (pregunta y respuesta) de las respuestas BUENAS anteriores a
+    `antes_de`. La fila queda con calificación, fecha y casa, para que el conteo y
+    el gráfico de comportamiento del bot no pierdan historia. Devuelve cuántas vació."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.patch(
+                f"{_base_url()}/rest/v1/respuestas_feedback?calificacion=eq.buena"
+                f"&creado_en=lt.{_iso_url(antes_de)}&pregunta=neq.",
+                json={"pregunta": "", "respuesta_bot": ""},
+                headers={**_headers(), "Prefer": "return=representation"},
+            )
+            if resp.status_code == 200:
+                return len(resp.json())
+            logger.error(f"Error vaciando buenas antiguas: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo vaciando buenas antiguas: {e}")
+    return 0
+
+
 async def eliminar_feedback(feedback_id: int) -> bool:
     """Borra una fila de feedback (pruebas o respuestas que no se van a trabajar).
     Devuelve True si existía y se borró."""
@@ -1522,3 +1542,83 @@ async def obtener_consulta_historial(historial_id: int) -> dict | None:
     except Exception as e:
         logger.warning(f"No se pudo leer la consulta {historial_id}: {e}")
         return None
+
+
+# ------------------------------------------------------------
+# Multicalendario (app/ical_calendarios.py)
+# ------------------------------------------------------------
+
+async def listar_calendarios_ical(solo_activos: bool = False) -> list[dict] | None:
+    """Filas de calendarios_ical (incluye `url` y `eventos`). None si falla la lectura."""
+    filtro = "&activo=eq.true" if solo_activos else ""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{_base_url()}/rest/v1/calendarios_ical?select=*&order=property_id.asc,id.asc{filtro}",
+                headers=_headers(),
+            )
+        if resp.status_code != 200:
+            logger.error(f"Error listando calendarios_ical: HTTP {resp.status_code}: {resp.text}")
+            return None
+        return resp.json()
+    except Exception as e:
+        logger.error(f"Fallo listando calendarios_ical: {e}")
+        return None
+
+
+async def crear_calendario_ical(property_id: str, url: str, origen: str) -> dict | None:
+    """Crea (o devuelve, si el mismo enlace ya estaba para esa casa) el calendario."""
+    headers = {**_headers(), "Prefer": "return=representation,resolution=ignore-duplicates"}
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{_base_url()}/rest/v1/calendarios_ical?on_conflict=property_id,url",
+                json={"property_id": property_id, "url": url, "origen": origen},
+                headers=headers,
+            )
+            if resp.status_code in (200, 201):
+                filas = resp.json()
+                if filas:
+                    return filas[0]
+            existente = await client.get(
+                f"{_base_url()}/rest/v1/calendarios_ical?property_id=eq.{quote(property_id, safe='')}"
+                f"&url=eq.{quote(url, safe='')}&select=*",
+                headers=_headers(),
+            )
+            if existente.status_code == 200 and existente.json():
+                return existente.json()[0]
+            logger.error(f"Error creando calendarios_ical: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo creando calendarios_ical: {e}")
+    return None
+
+
+async def actualizar_calendario_ical(calendario_id: int, campos: dict) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.patch(
+                f"{_base_url()}/rest/v1/calendarios_ical?id=eq.{int(calendario_id)}",
+                json=campos,
+                headers={**_headers(), "Prefer": "return=minimal"},
+            )
+        if resp.status_code in (200, 204):
+            return True
+        logger.error(f"Error actualizando calendarios_ical {calendario_id}: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo actualizando calendarios_ical {calendario_id}: {e}")
+    return False
+
+
+async def borrar_calendario_ical(calendario_id: int) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.delete(
+                f"{_base_url()}/rest/v1/calendarios_ical?id=eq.{int(calendario_id)}",
+                headers={**_headers(), "Prefer": "return=minimal"},
+            )
+        if resp.status_code in (200, 204):
+            return True
+        logger.error(f"Error borrando calendarios_ical {calendario_id}: HTTP {resp.status_code}: {resp.text}")
+    except Exception as e:
+        logger.error(f"Fallo borrando calendarios_ical {calendario_id}: {e}")
+    return False
