@@ -5,7 +5,7 @@ from fastapi import FastAPI, Request, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
-from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones, revision_externa, cercanias, feedback, revision_auto, ical_calendarios, zafiro_pm
+from app import gemini_client, supabase_client, telegram_client, state, logging_utils, admin, reportes, public, correcciones, revision_externa, cercanias, feedback, revision_auto, ical_calendarios, zafiro_pm, registros_correo
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("airbnb_admin_bot")
@@ -29,6 +29,7 @@ app.include_router(feedback.router)
 app.include_router(revision_auto.router)
 app.include_router(ical_calendarios.router)
 app.include_router(zafiro_pm.router)
+app.include_router(registros_correo.router)
 app.include_router(revision_externa.router)
 
 
@@ -36,6 +37,7 @@ app.include_router(revision_externa.router)
 async def _al_arrancar():
     ical_calendarios.iniciar_bucle()
     zafiro_pm.iniciar_bucle()
+    registros_correo.iniciar_bucle()
     await reportes.rehidratar_reportes_pendientes()
     try:
         await supabase_client.borrar_historial_antiguo(settings.RETENCION_HISTORIAL_DIAS)

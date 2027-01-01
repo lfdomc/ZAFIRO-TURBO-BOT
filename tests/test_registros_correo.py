@@ -1,0 +1,155 @@
+"""Pruebas del lector de correos de registro de huéspedes (app/registros_correo.py). Todos los datos son inventados."""
+import asyncio
+from datetime import date
+from email.message import EmailMessage
+from email.utils import format_datetime
+from datetime import datetime, timezone
+
+import pytest
+
+from app import registros_correo as rc, supabase_client
+
+TEXTO = """Alonso Ejemplo Uno llenó el registro
+Casa Oasis Apto #2 · jue 31 dic → dom 3 ene
+
+Casa\tCasa Oasis Apto #2
+Fechas\tjue 31 dic → dom 3 ene
+Personas\t2 adultos
+Huésped 1\tAlonso Ejemplo Uno · Cédula 100000001 (Costa Rica)
+Huésped 2\tPilar Ejemplo Dos · Cédula 100000002 (Costa Rica)
+Correo\tejemplo@example.com
+Teléfono\t70000000
+Placa\tAAA111
+Información adicional\tLlegamos tipo 4, tal vez
+nos atrasemos por la presa
+Contrato\tAceptado por Alonso Ejemplo
+Los documentos se borran solos del registro 30 días después de la salida; este correo no se borra, así que no lo reenvíes.
+"""
+
+TEXTO_SEPARADO = "\n".join(l.replace("\t", "\n") for l in TEXTO.split("\n"))
+
+
+def _correo(texto=TEXTO, html=None, fecha=datetime(2026, 12, 31, 4, 32, tzinfo=timezone.utc)):
+    m = EmailMessage()
+    m["From"] = "Zafiro PM <info@zafiropm.com>"
+    m["Subject"] = "Registro recibido · Casa Oasis Apto #2 · jue 31 dic"
+    m["Date"] = format_datetime(fecha)
+    m.set_content(texto)
+    if html:
+        m.add_alternative(html, subtype="html")
+    return m.as_bytes()
+
+
+def test_extraer_pares_con_tabuladores_y_con_lineas_separadas():
+    for t in (TEXTO, TEXTO_SEPARADO):
+        p = rc.extraer_pares(t)
+        assert p["casa"] == "Casa Oasis Apto #2"
+        assert p["fechas"] == "jue 31 dic → dom 3 ene"
+        assert p["huesped 2"].startswith("Pilar Ejemplo Dos")
+        assert p["telefono"] == "70000000"
+        assert p["placa"] == "AAA111"
+        assert p["informacion adicional"] == "Llegamos tipo 4, tal vez nos atrasemos por la presa"
+        assert "contrato" in p and "documentos" not in " ".join(p)
+
+
+def test_resolver_fechas_deduce_el_anio_con_el_dia_de_la_semana():
+    assert rc.resolver_fechas("jue 31 dic → dom 3 ene", date(2026, 12, 30)) == ("2026-12-31", "2027-01-03")
+    assert rc.resolver_fechas("sáb 9 ene → mié 13 ene", date(2026, 12, 20)) == ("2027-01-09", "2027-01-13")
+    assert rc.resolver_fechas("texto raro", date(2026, 12, 30)) is None
+    assert rc.resolver_fechas("lun 31 dic → dom 3 ene", date(2026, 12, 30)) is None  # el día de la semana no cuadra
+
+
+def test_parsear_huesped():
+    h = rc.parsear_huesped("Fernanda Ejemplo · Cédula 100000005 (Costa Rica)")
+    assert h == {"nombre": "Fernanda Ejemplo", "tipo_documento": "Cédula", "documento": "100000005", "pais": "Costa Rica"}
+    h = rc.parsear_huesped("John Example · Pasaporte X1234567 (Estados Unidos)")
+    assert h["tipo_documento"] == "Pasaporte" and h["documento"] == "X1234567" and h["pais"] == "Estados Unidos"
+    assert rc.parsear_huesped("Solo Nombre")["documento"] == ""
+
+
+def test_parsear_mensaje_completo():
+    r = rc.parsear_mensaje(_correo())
+    assert r["clave"] == "villa-verde|oasis2|2026-12-31|2027-01-03"
+    assert (r["property_id"], r["unit_id"], r["entrada"], r["salida"]) == ("villa-verde", "oasis2", "2026-12-31", "2027-01-03")
+    d = r["datos"]
+    assert d["personas"] == "2 adultos" and d["placa"] == "AAA111" and d["telefono"] == "70000000"
+    assert [h["documento"] for h in d["huespedes"]] == ["100000001", "100000002"]
+    assert d["quien_lleno"] == "Alonso Ejemplo Uno"
+    assert "presa" in d["info_adicional"]
+
+
+def test_parsear_mensaje_usa_el_html_si_el_texto_plano_no_trae_los_datos():
+    html = "<h1>Alonso Ejemplo Uno llenó el registro</h1><table>" + "".join(
+        f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in [
+            ("Casa", "Casa Oasis Apto #2"), ("Fechas", "jue 31 dic → dom 3 ene"), ("Personas", "1 adulto"),
+            ("Huésped 1", "Alonso Ejemplo Uno · Cédula 100000001 (Costa Rica)"), ("Placa", "AAA111")]) + "</table>"
+    r = rc.parsear_mensaje(_correo(texto="Tu cliente de correo no muestra HTML.", html=html))
+    assert r and r["datos"]["placa"] == "AAA111" and len(r["datos"]["huespedes"]) == 1
+
+
+def test_casa_sin_equivalencia_y_correo_de_otro_formato():
+    r = rc.parsear_mensaje(_correo(TEXTO.replace("Casa Oasis Apto #2", "Casa Inventada")))
+    assert r["property_id"] == "" and r["clave"].startswith("casa-inventada||")
+    assert rc.parsear_mensaje(_correo(texto="Hola, esto es otro tipo de correo.")) is None
+
+
+def test_fecha_imap_no_depende_del_idioma():
+    assert rc._fecha_imap(date(2026, 1, 5)) == "05-Jan-2026"
+
+
+def test_sincronizar_guarda_y_conserva_lo_anterior_si_falla(monkeypatch):
+    guardados, borrados = [], []
+
+    async def guardar(reg):
+        guardados.append(reg)
+        return True
+
+    async def borrar(salida):
+        borrados.append(salida)
+
+    monkeypatch.setattr(supabase_client, "guardar_registro_huesped", guardar)
+    monkeypatch.setattr(supabase_client, "borrar_registros_huespedes_antes", borrar)
+    monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
+    monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "abcd efgh ijkl mnop")
+    rc._vistos.clear()
+    monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("7", _correo()), ("8", _correo(texto="otro correo"))])
+    est = asyncio.run(rc.sincronizar())
+    assert est["ultimo_error"] is None and est["guardados"] == 1 and est["ilegibles"] == 1
+    assert len(guardados) == 1 and len(borrados) == 1
+    assert rc._vistos == {"7", "8"}
+
+    def falla(vistos):
+        raise rc.ErrorCorreo("Gmail rechazó el usuario")
+
+    monkeypatch.setattr(rc, "_leer_imap", falla)
+    est = asyncio.run(rc.sincronizar())
+    assert "rechazó" in est["ultimo_error"] and len(guardados) == 1
+
+
+def test_sin_variables_no_arranca(monkeypatch):
+    monkeypatch.delenv("ZAFIRO_CORREO_USUARIO", raising=False)
+    monkeypatch.delenv("ZAFIRO_CORREO_CLAVE", raising=False)
+    assert not rc.configurado()
+    est = asyncio.run(rc.sincronizar())
+    assert "Faltan las variables" in est["ultimo_error"]
+
+
+def test_no_guarda_casas_no_administradas(monkeypatch):
+    guardados = []
+
+    async def guardar(reg):
+        guardados.append(reg)
+        return True
+
+    async def borrar(salida):
+        return None
+
+    monkeypatch.setattr(supabase_client, "guardar_registro_huesped", guardar)
+    monkeypatch.setattr(supabase_client, "borrar_registros_huespedes_antes", borrar)
+    monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
+    monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
+    rc._vistos.clear()
+    monkeypatch.setattr(rc.ical_calendarios, "PROPIEDADES_NO_ADMINISTRADAS", {"villa-verde"})
+    monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("1", _correo())])
+    asyncio.run(rc.sincronizar())
+    assert guardados == []

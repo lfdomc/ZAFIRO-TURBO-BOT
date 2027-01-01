@@ -1707,3 +1707,60 @@ async def borrar_entradas_hechas_antes(dia: str) -> None:
             )
     except Exception as e:
         logger.warning(f"Fallo limpiando entradas_hechas: {e}")
+
+
+# ------------------------------------------------------------
+# Registros de huéspedes (correos de Zafiro PM). Datos sensibles: nunca se registran en logs.
+# ------------------------------------------------------------
+async def guardar_registro_huesped(registro: dict) -> bool:
+    """Upsert por clave: si el huésped reenvía el registro, queda el más reciente."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{_base_url()}/rest/v1/registros_huespedes?on_conflict=clave",
+                json=registro,
+                headers={**_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+            )
+        if resp.status_code in (200, 201, 204):
+            return True
+        logger.error(f"Error guardando registros_huespedes: HTTP {resp.status_code}")
+    except Exception as e:
+        logger.error(f"Fallo guardando registros_huespedes: {type(e).__name__}")
+    return False
+
+
+async def listar_registros_huespedes(entrada_desde: str, entrada_antes: str) -> list[dict] | None:
+    """Registros con entrada en [entrada_desde, entrada_antes). None si falla la lectura."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{_base_url()}/rest/v1/registros_huespedes",
+                params=[
+                    ("select", "clave,property_id,unit_id,casa,entrada,salida,recibido_en,datos"),
+                    ("entrada", f"gte.{entrada_desde}"),
+                    ("entrada", f"lt.{entrada_antes}"),
+                    ("order", "entrada.asc"),
+                    ("limit", "500"),
+                ],
+                headers=_headers(),
+            )
+        if resp.status_code != 200:
+            logger.error(f"Error listando registros_huespedes: HTTP {resp.status_code}")
+            return None
+        return resp.json()
+    except Exception as e:
+        logger.error(f"Fallo listando registros_huespedes: {type(e).__name__}")
+        return None
+
+
+async def borrar_registros_huespedes_antes(salida: str) -> None:
+    """Retención: borra los registros cuya salida es anterior a `salida` (YYYY-MM-DD)."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            await client.delete(
+                f"{_base_url()}/rest/v1/registros_huespedes",
+                params={"salida": f"lt.{salida}"},
+                headers={**_headers(), "Prefer": "return=minimal"},
+            )
+    except Exception as e:
+        logger.warning(f"Fallo limpiando registros_huespedes: {type(e).__name__}")

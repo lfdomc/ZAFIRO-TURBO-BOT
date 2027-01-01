@@ -1,0 +1,394 @@
+"""Lector del correo con los registros de huéspedes (Zafiro PM -> correo de la administradora).
+
+Cuando un huésped llena el registro, Zafiro PM manda un correo «Registro recibido · <casa> · <día>» con:
+casa, fechas, personas, nombre y documento de cada huésped, correo, teléfono, placa, información adicional
+y contrato. Este módulo lee esos correos por IMAP (contraseña de aplicación de Gmail), extrae los datos con
+reglas fijas (sin enviarlos a ningún modelo de IA) y los guarda en Supabase para mostrarlos en el panel.
+
+Variables de Railway: ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE (contraseña de aplicación).
+Opcionales: ZAFIRO_CORREO_CARPETA (INBOX por defecto; en Gmail una etiqueta es una carpeta, p. ej. "Zafiro datos"),
+ZAFIRO_CORREO_REMITENTE (info@zafiropm.com), ZAFIRO_CORREO_HOST (imap.gmail.com).
+
+Privacidad: solo se piden los correos del remitente y asunto de registros; se leen sin marcarlos como leídos;
+el contenido nunca se escribe en los logs; los registros se borran DIAS_CONSERVAR días después de la salida.
+"""
+import asyncio
+import email
+import imaplib
+import logging
+import os
+import re
+import unicodedata
+from datetime import date, datetime, timedelta, timezone
+from email import policy
+from email.utils import parsedate_to_datetime
+
+from bs4 import BeautifulSoup
+from fastapi import APIRouter, Header, HTTPException, Query
+
+from app import ical_calendarios, supabase_client
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+ZONA_CR = timezone(timedelta(hours=-6))
+DIAS_BUSQUEDA = 10  # cuántos días hacia atrás se buscan correos en cada lectura
+DIAS_CONSERVAR = 7  # los registros se borran este número de días después de la salida
+INTERVALO_MINUTOS = 10
+ASUNTO = "Registro recibido"
+MAX_MENSAJES = 200  # tope de correos nuevos por lectura
+MAX_BYTES_MENSAJE = 2_000_000
+
+_estado: dict = {
+    "corriendo": False, "ultimo_intento": None, "ultimo_ok": None, "ultimo_error": None,
+    "mensajes_nuevos": 0, "guardados": 0, "ilegibles": 0, "casas_sin_equivalencia": [],
+}
+_vistos: set[str] = set()  # uid de los correos ya procesados desde que arrancó el servidor
+_tarea_bucle: asyncio.Task | None = None
+
+
+class ErrorCorreo(Exception):
+    """Error esperable al leer el correo; el mensaje se muestra tal cual en el panel."""
+
+
+def _usuario() -> str:
+    return (os.getenv("ZAFIRO_CORREO_USUARIO") or "").strip()
+
+
+def _clave() -> str:
+    return (os.getenv("ZAFIRO_CORREO_CLAVE") or "").replace(" ", "")  # Google la muestra en grupos de 4 con espacios
+
+
+def configurado() -> bool:
+    return bool(_usuario() and _clave())
+
+
+def _sin_tildes(texto: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn").lower()
+
+
+# ------------------------------------------------------------
+# Extracción de datos del correo
+# ------------------------------------------------------------
+_ETQ = r"(?:Casa|Fechas|Personas|Hu[eé]sped\s*\d+|Correo|Tel[eé]fono|Placa|Informaci[oó]n adicional|Contrato)"
+_RE_SOLA = re.compile(rf"^({_ETQ})$", re.I)
+_RE_EN_LINEA = re.compile(rf"^({_ETQ})(?:\t+|\s*:\s+|\s{{2,}})(.+)$", re.I)
+_RE_PIE = re.compile(r"^(Los documentos se borran|Este correo)", re.I)
+_RE_QUIEN = re.compile(r"^(.+?)\s+llen[oó] el registro\s*$", re.I | re.M)
+
+
+def _normalizar_etiqueta(etiqueta: str) -> str:
+    return re.sub(r"\s+", " ", _sin_tildes(etiqueta)).strip()
+
+
+def extraer_pares(texto: str) -> dict[str, str]:
+    """{'casa': ..., 'fechas': ..., 'huesped 1': ..., 'telefono': ...} a partir del texto del correo.
+    Sirve tanto si cada dato viene como «Etiqueta<tab>valor» como si la etiqueta y el valor van en líneas separadas.
+    Lo que está antes de la primera etiqueta (título) y el pie del correo se ignoran."""
+    pares: dict[str, str] = {}
+    actual: str | None = None
+    for linea in (ln.strip() for ln in texto.replace("\r", "").split("\n")):
+        if not linea:
+            continue
+        if _RE_PIE.match(linea):
+            break
+        m = _RE_EN_LINEA.match(linea)
+        if m:
+            actual = _normalizar_etiqueta(m.group(1))
+            pares.setdefault(actual, m.group(2).strip())
+            continue
+        m = _RE_SOLA.match(linea)
+        if m:
+            actual = _normalizar_etiqueta(m.group(1))
+            pares.setdefault(actual, "")
+            continue
+        if actual and pares.get(actual, None) is not None:
+            # línea de continuación: solo se acepta si el valor de la etiqueta aún está vacío o es texto libre largo
+            if pares[actual] == "" or actual == "informacion adicional":
+                pares[actual] = f"{pares[actual]} {linea}".strip()
+    return pares
+
+
+_DIAS_SEMANA = {"lun": 0, "mar": 1, "mie": 2, "jue": 3, "vie": 4, "sab": 5, "dom": 6}
+_MESES = {"ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6, "jul": 7, "ago": 8, "sep": 9, "set": 9, "oct": 10, "nov": 11, "dic": 12}
+_RE_DM = re.compile(r"(?:(?P<sem>[^\W\d_]{3})[^\W\d_]*\.?,?\s+)?(?P<d>\d{1,2})\s+(?:de\s+)?(?P<m>[^\W\d_]{3})[^\W\d_]*", re.I)
+
+
+def _dm(trozo: str) -> tuple[int | None, int, int] | None:
+    m = _RE_DM.search(trozo)
+    if not m:
+        return None
+    mes = _MESES.get(_sin_tildes(m.group("m")))
+    if not mes:
+        return None
+    sem = _DIAS_SEMANA.get(_sin_tildes(m.group("sem"))) if m.group("sem") else None
+    return sem, int(m.group("d")), mes
+
+
+def _fecha_valida(anio: int, mes: int, dia: int) -> date | None:
+    try:
+        return date(anio, mes, dia)
+    except ValueError:
+        return None
+
+
+def resolver_fechas(texto: str, referencia: date) -> tuple[str, str] | None:
+    """«jue 31 dic → dom 3 ene» -> ('2026-12-31', '2027-01-03'). El correo no trae año: se deduce con el día de la semana
+    (si viene) y la fecha del correo: la entrada es la fecha más cercana a `referencia` dentro de [-30, +400] días."""
+    partes = re.split(r"→|->|—|–|\s-\s", texto)
+    if len(partes) != 2:
+        return None
+    a, b = _dm(partes[0]), _dm(partes[1])
+    if not a or not b:
+        return None
+    candidatos = []
+    for anio in (referencia.year - 1, referencia.year, referencia.year + 1):
+        f = _fecha_valida(anio, a[2], a[1])
+        if f and (a[0] is None or f.weekday() == a[0]) and -30 <= (f - referencia).days <= 400:
+            candidatos.append(f)
+    if not candidatos:
+        return None
+    entrada = min(candidatos, key=lambda f: abs((f - referencia).days))
+    for n in range(1, 91):
+        f = entrada + timedelta(days=n)
+        if f.month == b[2] and f.day == b[1] and (b[0] is None or f.weekday() == b[0]):
+            return entrada.isoformat(), f.isoformat()
+    return None
+
+
+_RE_DOC = re.compile(r"^(?P<tipo>[^\W\d_][^\d]*?)\s+(?P<num>[A-Za-z0-9\-]{4,})\s*(?:\((?P<pais>[^)]*)\))?\s*$")
+
+
+def parsear_huesped(texto: str) -> dict:
+    """«Nombre Apellido · Cédula 100000000 (Costa Rica)» -> {nombre, tipo_documento, documento, pais}."""
+    partes = [p.strip() for p in texto.split(" · ")]
+    huesped = {"nombre": partes[0], "tipo_documento": "", "documento": "", "pais": ""}
+    doc = " · ".join(partes[1:]).strip()
+    if doc:
+        m = _RE_DOC.match(doc)
+        if m:
+            huesped.update(tipo_documento=m.group("tipo").strip(), documento=m.group("num"), pais=(m.group("pais") or "").strip())
+        else:
+            huesped["documento"] = doc
+    return huesped
+
+
+def _equivalencia(casa: str) -> tuple[str, str] | None:
+    buscada = _sin_tildes(casa).strip()
+    for nombre, destino in ical_calendarios.EQUIVALENCIAS_ZAFIRO.items():
+        if _sin_tildes(nombre).strip() == buscada:
+            return destino
+    return None
+
+
+def _texto_de(msg) -> str:
+    """Texto del correo: la parte text/plain si trae las etiquetas; si no, el HTML convertido a texto."""
+    plano = html = ""
+    for parte in msg.walk():
+        tipo = parte.get_content_type()
+        if tipo not in ("text/plain", "text/html"):
+            continue
+        try:
+            contenido = parte.get_content()
+        except (LookupError, UnicodeDecodeError):
+            continue
+        if tipo == "text/plain" and not plano:
+            plano = contenido
+        elif tipo == "text/html" and not html:
+            html = BeautifulSoup(contenido, "html.parser").get_text("\n")
+    for candidato in (plano, html):
+        pares = extraer_pares(candidato) if candidato else {}
+        if "casa" in pares and "fechas" in pares:
+            return candidato
+    return plano or html
+
+
+def parsear_mensaje(raw: bytes) -> dict | None:
+    """Convierte un correo crudo en un registro, o None si no tiene el formato esperado."""
+    msg = email.message_from_bytes(raw, policy=policy.default)
+    texto = _texto_de(msg)
+    pares = extraer_pares(texto)
+    if not pares.get("casa") or not pares.get("fechas"):
+        return None
+    try:
+        recibido = parsedate_to_datetime(str(msg["Date"])).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        recibido = datetime.now(timezone.utc)
+    fechas = resolver_fechas(pares["fechas"], recibido.astimezone(ZONA_CR).date())
+    if not fechas:
+        return None
+    entrada, salida = fechas
+    casa = pares["casa"].strip()
+    destino = _equivalencia(casa)
+    property_id, unit_id = destino if destino else ("", "")
+    huespedes = [
+        parsear_huesped(valor) for etiqueta, valor in sorted(
+            ((k, v) for k, v in pares.items() if k.startswith("huesped ") and v.strip()),
+            key=lambda kv: int(re.sub(r"\D", "", kv[0]) or 0),
+        )
+    ]
+    quien = _RE_QUIEN.search(texto)
+    slug = property_id or re.sub(r"[^a-z0-9]+", "-", _sin_tildes(casa)).strip("-") or "sin-casa"
+    return {
+        "clave": "|".join([slug, unit_id, entrada, salida]),
+        "property_id": property_id, "unit_id": unit_id, "casa": casa[:120],
+        "entrada": entrada, "salida": salida, "recibido_en": recibido.isoformat(),
+        "datos": {
+            "personas": pares.get("personas", "")[:120],
+            "huespedes": huespedes[:30],
+            "correo": pares.get("correo", "")[:160],
+            "telefono": pares.get("telefono", "")[:60],
+            "placa": pares.get("placa", "")[:40],
+            "info_adicional": pares.get("informacion adicional", "")[:1000],
+            "contrato": pares.get("contrato", "")[:160],
+            "quien_lleno": (quien.group(1).strip() if quien else (huespedes[0]["nombre"] if huespedes else ""))[:120],
+        },
+    }
+
+
+# ------------------------------------------------------------
+# Lectura del buzón (IMAP)
+# ------------------------------------------------------------
+_MESES_IMAP = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def _fecha_imap(d: date) -> str:
+    return f"{d.day:02d}-{_MESES_IMAP[d.month - 1]}-{d.year}"  # sin strftime: no depende del idioma del servidor
+
+
+def _leer_imap(ya_vistos: set[str]) -> list[tuple[str, bytes]]:
+    """Bloqueante (se ejecuta en un hilo). Devuelve [(uid, correo crudo)] de los correos de registros aún no procesados."""
+    host = os.getenv("ZAFIRO_CORREO_HOST", "imap.gmail.com")
+    carpeta = os.getenv("ZAFIRO_CORREO_CARPETA", "INBOX")
+    remitente = os.getenv("ZAFIRO_CORREO_REMITENTE", "info@zafiropm.com")
+    desde = _fecha_imap(datetime.now(ZONA_CR).date() - timedelta(days=DIAS_BUSQUEDA))
+    imap = imaplib.IMAP4_SSL(host, 993, timeout=30)
+    try:
+        try:
+            imap.login(_usuario(), _clave())
+        except imaplib.IMAP4.error:
+            raise ErrorCorreo("Gmail rechazó el usuario o la contraseña de aplicación (revisá ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE).")
+        tipo, _ = imap.select(f'"{carpeta}"', readonly=True)  # solo lectura: no marca nada como leído
+        if tipo != "OK":
+            raise ErrorCorreo(f"No encontré la carpeta o etiqueta «{carpeta}» en el correo (ZAFIRO_CORREO_CARPETA).")
+        tipo, datos = imap.uid("SEARCH", None, f'(FROM "{remitente}" SUBJECT "{ASUNTO}" SINCE {desde})')
+        if tipo != "OK":
+            raise ErrorCorreo("La búsqueda en el correo falló.")
+        uids = [u.decode() for u in (datos[0] or b"").split()]
+        nuevos = [u for u in uids if u not in ya_vistos][-MAX_MENSAJES:]
+        salida: list[tuple[str, bytes]] = []
+        for uid in nuevos:
+            tipo, partes = imap.uid("FETCH", uid, "(BODY.PEEK[])")
+            if tipo == "OK" and partes and isinstance(partes[0], tuple) and len(partes[0][1]) <= MAX_BYTES_MENSAJE:
+                salida.append((uid, partes[0][1]))
+        return salida
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
+async def sincronizar() -> dict:
+    """Lee los correos nuevos de registros y guarda sus datos. Conserva lo anterior si algo falla."""
+    if _estado["corriendo"]:
+        return dict(_estado)
+    _estado.update(corriendo=True, ultimo_intento=datetime.now(timezone.utc).isoformat())
+    try:
+        if not configurado():
+            raise ErrorCorreo("Faltan las variables ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE en Railway.")
+        mensajes = await asyncio.to_thread(_leer_imap, set(_vistos))
+        registros, ilegibles = [], 0
+        for uid, raw in mensajes:
+            try:
+                reg = parsear_mensaje(raw)
+            except Exception as e:  # nunca se registra el contenido del correo
+                logger.warning(f"Correo de registro ilegible ({type(e).__name__})")
+                reg = None
+            if reg:
+                registros.append(reg)
+            else:
+                ilegibles += 1
+        registros.sort(key=lambda r: r["recibido_en"])  # si un huésped reenvía el registro, gana el más reciente
+        guardados = 0
+        for reg in registros:
+            if reg["property_id"] in ical_calendarios.PROPIEDADES_NO_ADMINISTRADAS:
+                continue
+            if not await supabase_client.guardar_registro_huesped(reg):
+                raise ErrorCorreo("Leí los correos pero no pude guardar los registros (¿falta crear la tabla registros_huespedes?).")
+            guardados += 1
+        _vistos.update(uid for uid, _ in mensajes)
+        await supabase_client.borrar_registros_huespedes_antes((datetime.now(ZONA_CR).date() - timedelta(days=DIAS_CONSERVAR)).isoformat())
+        _estado.update(
+            ultimo_ok=datetime.now(timezone.utc).isoformat(), ultimo_error=None, mensajes_nuevos=len(mensajes), guardados=guardados,
+            ilegibles=ilegibles, casas_sin_equivalencia=sorted({r["casa"] for r in registros if not r["property_id"]}),
+        )
+    except ErrorCorreo as e:
+        _estado["ultimo_error"] = str(e)
+        logger.warning(f"Lector de correo de registros: {e}")
+    except (imaplib.IMAP4.error, OSError) as e:
+        _estado["ultimo_error"] = f"No se pudo conectar con el correo ({type(e).__name__})."
+        logger.warning(f"Lector de correo de registros: fallo de conexión {type(e).__name__}")
+    except Exception as e:
+        _estado["ultimo_error"] = f"Error inesperado leyendo el correo ({type(e).__name__})."
+        logger.error(f"Lector de correo de registros: error inesperado {type(e).__name__}")
+    finally:
+        _estado["corriendo"] = False
+    return dict(_estado)
+
+
+async def _bucle():
+    await asyncio.sleep(120)  # deja que el arranque y las otras lecturas terminen primero
+    while True:
+        try:
+            await sincronizar()
+        except Exception as e:
+            logger.error(f"Fallo en el ciclo del lector de correo: {type(e).__name__}")
+        await asyncio.sleep(INTERVALO_MINUTOS * 60)
+
+
+def iniciar_bucle() -> None:
+    """Se llama una vez al arrancar el servidor. Sin credenciales no hace nada."""
+    global _tarea_bucle
+    if not configurado():
+        logger.info("Lector de correo de registros apagado: faltan ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE.")
+        return
+    if _tarea_bucle is None or _tarea_bucle.done():
+        _tarea_bucle = asyncio.get_running_loop().create_task(_bucle())
+
+
+# ------------------------------------------------------------
+# Endpoints (X-Admin-Key)
+# ------------------------------------------------------------
+@router.get("/admin/registros")
+async def listar_registros(
+    desde: str = Query(..., description="YYYY-MM-DD"),
+    dias: int = Query(14, ge=1, le=60),
+    x_admin_key: str | None = Header(default=None),
+):
+    """Registros de huéspedes cuya entrada cae en [desde, desde+dias)."""
+    ical_calendarios._verificar(x_admin_key)
+    try:
+        inicio = date.fromisoformat(desde)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="'desde' debe ser YYYY-MM-DD.")
+    filas = await supabase_client.listar_registros_huespedes(inicio.isoformat(), (inicio + timedelta(days=dias)).isoformat())
+    if filas is None:
+        raise HTTPException(status_code=502, detail="No se pudieron leer los registros (¿falta crear la tabla registros_huespedes en Supabase?).")
+    return {"registros": filas}
+
+
+@router.get("/admin/registros/estado")
+async def estado(x_admin_key: str | None = Header(default=None)):
+    ical_calendarios._verificar(x_admin_key)
+    return {**_estado, "configurado": configurado(), "intervalo_minutos": INTERVALO_MINUTOS}
+
+
+@router.post("/admin/registros/leer")
+async def leer_ahora(x_admin_key: str | None = Header(default=None)):
+    ical_calendarios._verificar(x_admin_key)
+    if not configurado():
+        raise HTTPException(status_code=400, detail="Faltan las variables ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE en Railway.")
+    if _estado["corriendo"]:
+        raise HTTPException(status_code=409, detail="Ya hay una lectura en curso.")
+    return {**await sincronizar(), "configurado": True}
