@@ -112,9 +112,12 @@ def test_sincronizar_guarda_y_conserva_lo_anterior_si_falla(monkeypatch):
     monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
     monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "abcd efgh ijkl mnop")
     rc._vistos.clear()
+    marcados = []
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: (marcados.extend(uids), len(uids))[1])
     monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("7", _correo()), ("8", _correo(texto="otro correo"))])
     est = asyncio.run(rc.sincronizar())
     assert est["ultimo_error"] is None and est["guardados"] == 1 and est["ilegibles"] == 1
+    assert marcados == ["7"]  # el ilegible se deja sin etiqueta y sin leer
     assert len(guardados) == 1 and len(borrados) == 1
     assert rc._vistos == {"7", "8"}
 
@@ -150,6 +153,64 @@ def test_no_guarda_casas_no_administradas(monkeypatch):
     monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
     rc._vistos.clear()
     monkeypatch.setattr(rc.ical_calendarios, "PROPIEDADES_NO_ADMINISTRADAS", {"villa-verde"})
+    marcados = []
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: (marcados.extend(uids), len(uids))[1])
     monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("1", _correo())])
     asyncio.run(rc.sincronizar())
-    assert guardados == []
+    assert guardados == [] and marcados == ["1"]
+
+
+def test_consulta_gmail_busca_lo_que_no_tiene_etiqueta(monkeypatch):
+    monkeypatch.delenv("ZAFIRO_CORREO_ETIQUETA", raising=False)
+    q = rc._consulta_gmail()
+    assert q.startswith('"') and q.endswith('"')
+    assert "-label:Zafiro-procesado" in q and 'subject:\\"Registro recibido\\"' in q and "from:info@zafiropm.com" in q
+
+
+def test_un_fallo_al_marcar_no_pierde_lo_guardado(monkeypatch):
+    guardados = []
+
+    async def guardar(reg):
+        guardados.append(reg)
+        return True
+
+    async def borrar(salida):
+        return None
+
+    def no_marca(uids):
+        raise rc.ErrorCorreo("sin permiso")
+
+    monkeypatch.setattr(supabase_client, "guardar_registro_huesped", guardar)
+    monkeypatch.setattr(supabase_client, "borrar_registros_huespedes_antes", borrar)
+    monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
+    monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
+    rc._vistos.clear()
+    monkeypatch.setattr(rc, "_marcar_procesados", no_marca)
+    monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("1", _correo())])
+    est = asyncio.run(rc.sincronizar())
+    assert len(guardados) == 1 and est["ultimo_error"] is None and "no pude marcar" in est["aviso"]
+    assert "1" in rc._vistos  # no se vuelve a procesar mientras el servidor siga encendido
+
+
+def test_no_guarda_registros_cuyo_retiro_ya_vencio(monkeypatch):
+    guardados = []
+
+    async def guardar(reg):
+        guardados.append(reg)
+        return True
+
+    async def borrar(salida):
+        return None
+
+    monkeypatch.setattr(supabase_client, "guardar_registro_huesped", guardar)
+    monkeypatch.setattr(supabase_client, "borrar_registros_huespedes_antes", borrar)
+    monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
+    monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
+    rc._vistos.clear()
+    marcados = []
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: (marcados.extend(uids), len(uids))[1])
+    # correo viejo: estadía terminada en enero de 2026 (hoy real es posterior)
+    viejo = _correo(fecha=datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)).replace(b"jue 31 dic", b"vie 2 ene").replace(b"dom 3 ene", b"lun 5 ene")
+    monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("5", viejo)])
+    asyncio.run(rc.sincronizar())
+    assert guardados == [] and marcados == ["5"]

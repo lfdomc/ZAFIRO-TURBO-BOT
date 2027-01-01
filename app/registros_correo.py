@@ -7,7 +7,12 @@ reglas fijas (sin enviarlos a ningún modelo de IA) y los guarda en Supabase par
 
 Variables de Railway: ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE (contraseña de aplicación).
 Opcionales: ZAFIRO_CORREO_CARPETA (INBOX por defecto; en Gmail una etiqueta es una carpeta, p. ej. "Zafiro datos"),
-ZAFIRO_CORREO_REMITENTE (info@zafiropm.com), ZAFIRO_CORREO_HOST (imap.gmail.com).
+ZAFIRO_CORREO_REMITENTE (info@zafiropm.com), ZAFIRO_CORREO_ETIQUETA (Zafiro-procesado).
+
+Los correos llegan cuando el huésped reserva y llena el formulario, semanas antes de la entrada, así que no se busca
+por fecha de llegada del correo sino por «todavía sin la etiqueta de procesado» (búsqueda de Gmail, X-GM-RAW).
+Al guardar un registro se le pone la etiqueta y se marca como leído; los que no se pudieron interpretar se dejan
+tal cual (sin etiqueta y sin leer) para que la administradora los vea.
 
 Privacidad: solo se piden los correos del remitente y asunto de registros; se leen sin marcarlos como leídos;
 el contenido nunca se escribe en los logs; los registros se borran DIAS_CONSERVAR días después de la salida.
@@ -32,7 +37,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 ZONA_CR = timezone(timedelta(hours=-6))
-DIAS_BUSQUEDA = 10  # cuántos días hacia atrás se buscan correos en cada lectura
+DIAS_BUSQUEDA = 120  # tope hacia atrás de la búsqueda (acota la primera lectura, cuando todo está sin etiqueta)
 DIAS_CONSERVAR = 7  # los registros se borran este número de días después de la salida
 INTERVALO_MINUTOS = 10
 ASUNTO = "Registro recibido"
@@ -41,7 +46,7 @@ MAX_BYTES_MENSAJE = 2_000_000
 
 _estado: dict = {
     "corriendo": False, "ultimo_intento": None, "ultimo_ok": None, "ultimo_error": None,
-    "mensajes_nuevos": 0, "guardados": 0, "ilegibles": 0, "casas_sin_equivalencia": [],
+    "mensajes_nuevos": 0, "guardados": 0, "ilegibles": 0, "aviso": None, "casas_sin_equivalencia": [],
 }
 _vistos: set[str] = set()  # uid de los correos ya procesados desde que arrancó el servidor
 _tarea_bucle: asyncio.Task | None = None
@@ -256,24 +261,45 @@ def _fecha_imap(d: date) -> str:
     return f"{d.day:02d}-{_MESES_IMAP[d.month - 1]}-{d.year}"  # sin strftime: no depende del idioma del servidor
 
 
-def _leer_imap(ya_vistos: set[str]) -> list[tuple[str, bytes]]:
-    """Bloqueante (se ejecuta en un hilo). Devuelve [(uid, correo crudo)] de los correos de registros aún no procesados."""
+def _etiqueta() -> str:
+    return (os.getenv("ZAFIRO_CORREO_ETIQUETA") or "Zafiro-procesado").strip()
+
+
+def _abrir(solo_lectura: bool):
+    """Conexión IMAP con la carpeta elegida ya seleccionada."""
     host = os.getenv("ZAFIRO_CORREO_HOST", "imap.gmail.com")
     carpeta = os.getenv("ZAFIRO_CORREO_CARPETA", "INBOX")
-    remitente = os.getenv("ZAFIRO_CORREO_REMITENTE", "info@zafiropm.com")
-    desde = _fecha_imap(datetime.now(ZONA_CR).date() - timedelta(days=DIAS_BUSQUEDA))
     imap = imaplib.IMAP4_SSL(host, 993, timeout=30)
     try:
         try:
             imap.login(_usuario(), _clave())
         except imaplib.IMAP4.error:
             raise ErrorCorreo("Gmail rechazó el usuario o la contraseña de aplicación (revisá ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE).")
-        tipo, _ = imap.select(f'"{carpeta}"', readonly=True)  # solo lectura: no marca nada como leído
+        tipo, _ = imap.select(f'"{carpeta}"', readonly=solo_lectura)
         if tipo != "OK":
             raise ErrorCorreo(f"No encontré la carpeta o etiqueta «{carpeta}» en el correo (ZAFIRO_CORREO_CARPETA).")
-        tipo, datos = imap.uid("SEARCH", None, f'(FROM "{remitente}" SUBJECT "{ASUNTO}" SINCE {desde})')
+        return imap
+    except Exception:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+        raise
+
+
+def _consulta_gmail() -> str:
+    remitente = os.getenv("ZAFIRO_CORREO_REMITENTE", "info@zafiropm.com")
+    q = f'from:{remitente} subject:"{ASUNTO}" -label:{_etiqueta()} newer_than:{DIAS_BUSQUEDA}d'
+    return '"' + q.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _leer_imap(ya_vistos: set[str]) -> list[tuple[str, bytes]]:
+    """Bloqueante (se ejecuta en un hilo). Devuelve [(uid, correo crudo)] de los correos de registros sin etiqueta de procesado."""
+    imap = _abrir(solo_lectura=True)  # solo lectura: leer no marca nada como leído
+    try:
+        tipo, datos = imap.uid("SEARCH", "X-GM-RAW", _consulta_gmail())
         if tipo != "OK":
-            raise ErrorCorreo("La búsqueda en el correo falló.")
+            raise ErrorCorreo("La búsqueda en el correo falló (solo funciona con Gmail).")
         uids = [u.decode() for u in (datos[0] or b"").split()]
         nuevos = [u for u in uids if u not in ya_vistos][-MAX_MENSAJES:]
         salida: list[tuple[str, bytes]] = []
@@ -282,6 +308,26 @@ def _leer_imap(ya_vistos: set[str]) -> list[tuple[str, bytes]]:
             if tipo == "OK" and partes and isinstance(partes[0], tuple) and len(partes[0][1]) <= MAX_BYTES_MENSAJE:
                 salida.append((uid, partes[0][1]))
         return salida
+    finally:
+        try:
+            imap.logout()
+        except Exception:
+            pass
+
+
+def _marcar_procesados(uids: list[str]) -> int:
+    """Bloqueante. Pone la etiqueta de procesado y marca como leídos los correos ya guardados. Devuelve cuántos marcó."""
+    if not uids:
+        return 0
+    imap = _abrir(solo_lectura=False)
+    hechos = 0
+    try:
+        for uid in uids:
+            t1, _ = imap.uid("STORE", uid, "+X-GM-LABELS", f'("{_etiqueta()}")')
+            t2, _ = imap.uid("STORE", uid, "+FLAGS", "(\\Seen)")
+            if t1 == "OK" and t2 == "OK":
+                hechos += 1
+        return hechos
     finally:
         try:
             imap.logout()
@@ -306,22 +352,34 @@ async def sincronizar() -> dict:
                 logger.warning(f"Correo de registro ilegible ({type(e).__name__})")
                 reg = None
             if reg:
-                registros.append(reg)
+                registros.append((uid, reg))
             else:
                 ilegibles += 1
-        registros.sort(key=lambda r: r["recibido_en"])  # si un huésped reenvía el registro, gana el más reciente
-        guardados = 0
-        for reg in registros:
-            if reg["property_id"] in ical_calendarios.PROPIEDADES_NO_ADMINISTRADAS:
+        registros.sort(key=lambda t: t[1]["recibido_en"])  # si un huésped reenvía el registro, gana el más reciente
+        limite = (datetime.now(ZONA_CR).date() - timedelta(days=DIAS_CONSERVAR)).isoformat()
+        guardados, a_marcar = 0, []
+        for uid, reg in registros:
+            if reg["salida"] < limite or reg["property_id"] in ical_calendarios.PROPIEDADES_NO_ADMINISTRADAS:
+                a_marcar.append(uid)  # no se guarda (ya venció o no se administra), pero se marca para no volver a leerlo
                 continue
             if not await supabase_client.guardar_registro_huesped(reg):
                 raise ErrorCorreo("Leí los correos pero no pude guardar los registros (¿falta crear la tabla registros_huespedes?).")
             guardados += 1
+            a_marcar.append(uid)
+        aviso = None
+        try:
+            marcados = await asyncio.to_thread(_marcar_procesados, a_marcar)
+            if marcados < len(a_marcar):
+                aviso = f"Guardé los registros pero solo pude marcar {marcados} de {len(a_marcar)} correos como procesados."
+        except (ErrorCorreo, imaplib.IMAP4.error, OSError) as e:
+            aviso = f"Guardé los registros pero no pude marcar los correos como procesados ({type(e).__name__})."
+        if aviso:
+            logger.warning(f"Lector de correo de registros: {aviso}")
         _vistos.update(uid for uid, _ in mensajes)
-        await supabase_client.borrar_registros_huespedes_antes((datetime.now(ZONA_CR).date() - timedelta(days=DIAS_CONSERVAR)).isoformat())
+        await supabase_client.borrar_registros_huespedes_antes(limite)
         _estado.update(
             ultimo_ok=datetime.now(timezone.utc).isoformat(), ultimo_error=None, mensajes_nuevos=len(mensajes), guardados=guardados,
-            ilegibles=ilegibles, casas_sin_equivalencia=sorted({r["casa"] for r in registros if not r["property_id"]}),
+            ilegibles=ilegibles, aviso=aviso, casas_sin_equivalencia=sorted({r["casa"] for _, r in registros if not r["property_id"]}),
         )
     except ErrorCorreo as e:
         _estado["ultimo_error"] = str(e)
