@@ -64,6 +64,14 @@ def _clave() -> str:
     return (os.getenv("ZAFIRO_CORREO_CLAVE") or "").replace(" ", "")  # Google la muestra en grupos de 4 con espacios
 
 
+def _usuario_enmascarado() -> str:
+    u = _usuario()
+    if "@" not in u:
+        return f"«{u[:1]}…» (no parece un correo)" if u else "(vacío)"
+    local, dominio = u.split("@", 1)
+    return f"{local[:1]}***@{dominio}"
+
+
 def configurado() -> bool:
     return bool(_usuario() and _clave())
 
@@ -344,7 +352,15 @@ async def sincronizar() -> dict:
     try:
         if not configurado():
             raise ErrorCorreo("Faltan las variables ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE en Railway.")
+        clave = os.getenv("ZAFIRO_CORREO_CLAVE") or ""
+        nota_comillas = ", con comillas: quitalas en Railway" if clave[:1] in ('"', "'") else ""
+        logger.info(
+            f"Lector de correo de registros: conectando a {os.getenv('ZAFIRO_CORREO_HOST', 'imap.gmail.com')} como {_usuario_enmascarado()} "
+            f"(clave de {len(_clave())} caracteres{nota_comillas}; una contraseña de aplicación tiene 16), "
+            f"carpeta «{os.getenv('ZAFIRO_CORREO_CARPETA', 'INBOX')}»"
+        )
         mensajes = await asyncio.to_thread(_leer_imap, set(_vistos))
+        logger.info(f"Lector de correo de registros: {len(mensajes)} correo(s) nuevo(s) sin etiqueta de procesado")
         registros, ilegibles = [], 0
         for uid, raw in mensajes:
             try:
@@ -378,6 +394,7 @@ async def sincronizar() -> dict:
             logger.warning(f"Lector de correo de registros: {aviso}")
         _vistos.update(uid for uid, _ in mensajes)
         await supabase_client.borrar_registros_huespedes_antes(limite)
+        logger.info(f"Lector de correo de registros: {guardados} registro(s) guardado(s), {ilegibles} sin interpretar, {len(a_marcar)} marcado(s) como procesado(s)")
         _estado.update(
             ultimo_ok=datetime.now(timezone.utc).isoformat(), ultimo_error=None, mensajes_nuevos=len(mensajes), guardados=guardados,
             ilegibles=ilegibles, aviso=aviso, casas_sin_equivalencia=sorted({r["casa"] for _, r in registros if not r["property_id"]}),
