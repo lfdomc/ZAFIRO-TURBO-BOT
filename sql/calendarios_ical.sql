@@ -46,7 +46,7 @@ alter table public.entradas_hechas enable row level security;
 
 -- Registros que llenan los huéspedes (llegan por correo desde Zafiro PM): nombres, documentos, placa, teléfono.
 -- Datos sensibles: solo el backend (service role) los lee; RLS activa y sin políticas.
--- Se borran 7 días después de la salida. La clave es "<property>|<unit>|<entrada>|<salida>".
+-- Se borran 7 días después de la fecha de entrada; los de huéspedes que aún no entran se conservan. La clave es "<property>|<unit>|<entrada>|<salida>".
 create table if not exists public.registros_huespedes (
   clave       text primary key,
   property_id text not null default '',

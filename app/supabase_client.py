@@ -1753,13 +1753,13 @@ async def listar_registros_huespedes(entrada_desde: str, entrada_antes: str) -> 
         return None
 
 
-async def borrar_registros_huespedes_antes(salida: str) -> None:
-    """Retención: borra los registros cuya salida es anterior a `salida` (YYYY-MM-DD)."""
+async def borrar_registros_huespedes_antes(entrada: str) -> None:
+    """Retención: borra los registros cuya fecha de entrada es anterior a `entrada` (YYYY-MM-DD). Los futuros se conservan."""
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             await client.delete(
                 f"{_base_url()}/rest/v1/registros_huespedes",
-                params={"salida": f"lt.{salida}"},
+                params={"entrada": f"lt.{entrada}"},
                 headers={**_headers(), "Prefer": "return=minimal"},
             )
     except Exception as e:

@@ -214,3 +214,38 @@ def test_no_guarda_registros_cuyo_retiro_ya_vencio(monkeypatch):
     monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("5", viejo)])
     asyncio.run(rc.sincronizar())
     assert guardados == [] and marcados == ["5"]
+
+
+def test_se_conserva_un_registro_futuro_y_uno_de_hace_pocos_dias(monkeypatch):
+    from datetime import timedelta
+    hoy = datetime.now(rc.ZONA_CR).date()
+    nombres = ["lun", "mar", "mie", "jue", "vie", "sab", "dom"]
+    meses = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+
+    def texto_para(entrada):
+        salida = entrada + timedelta(days=3)
+        f = lambda d: f"{nombres[d.weekday()]} {d.day} {meses[d.month - 1]}"
+        return TEXTO.replace("jue 31 dic → dom 3 ene", f"{f(entrada)} → {f(salida)}")
+
+    guardados = []
+
+    async def guardar(reg):
+        guardados.append(reg["entrada"])
+        return True
+
+    async def borrar(entrada):
+        guardados.append(("limite", entrada))
+
+    monkeypatch.setattr(supabase_client, "guardar_registro_huesped", guardar)
+    monkeypatch.setattr(supabase_client, "borrar_registros_huespedes_antes", borrar)
+    monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
+    monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
+    rc._vistos.clear()
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: len(uids))
+    ahora = datetime.now(timezone.utc)
+    futuro, reciente, viejo = hoy + timedelta(days=40), hoy - timedelta(days=5), hoy - timedelta(days=9)
+    monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [
+        ("1", _correo(texto_para(futuro), fecha=ahora)), ("2", _correo(texto_para(reciente), fecha=ahora)), ("3", _correo(texto_para(viejo), fecha=ahora))])
+    asyncio.run(rc.sincronizar())
+    assert sorted(x for x in guardados if isinstance(x, str)) == sorted([futuro.isoformat(), reciente.isoformat()])
+    assert ("limite", (hoy - timedelta(days=7)).isoformat()) in guardados

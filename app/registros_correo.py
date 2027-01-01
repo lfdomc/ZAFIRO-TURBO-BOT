@@ -15,7 +15,7 @@ Al guardar un registro se le pone la etiqueta y se marca como leído; los que no
 tal cual (sin etiqueta y sin leer) para que la administradora los vea.
 
 Privacidad: solo se piden los correos del remitente y asunto de registros; se leen sin marcarlos como leídos;
-el contenido nunca se escribe en los logs; los registros se borran DIAS_CONSERVAR días después de la salida.
+el contenido nunca se escribe en los logs; los registros se borran DIAS_CONSERVAR días después de la fecha de entrada (los de huéspedes que aún no entran se conservan).
 """
 import asyncio
 import email
@@ -38,7 +38,7 @@ router = APIRouter()
 
 ZONA_CR = timezone(timedelta(hours=-6))
 DIAS_BUSQUEDA = 120  # tope hacia atrás de la búsqueda (acota la primera lectura, cuando todo está sin etiqueta)
-DIAS_CONSERVAR = 7  # los registros se borran este número de días después de la salida
+DIAS_CONSERVAR = 7  # los registros se borran este número de días después de la fecha de entrada
 INTERVALO_MINUTOS = 10
 ASUNTO = "Registro recibido"
 MAX_MENSAJES = 200  # tope de correos nuevos por lectura
@@ -359,8 +359,8 @@ async def sincronizar() -> dict:
         limite = (datetime.now(ZONA_CR).date() - timedelta(days=DIAS_CONSERVAR)).isoformat()
         guardados, a_marcar = 0, []
         for uid, reg in registros:
-            if reg["salida"] < limite or reg["property_id"] in ical_calendarios.PROPIEDADES_NO_ADMINISTRADAS:
-                a_marcar.append(uid)  # no se guarda (ya venció o no se administra), pero se marca para no volver a leerlo
+            if reg["entrada"] < limite or reg["property_id"] in ical_calendarios.PROPIEDADES_NO_ADMINISTRADAS:
+                a_marcar.append(uid)  # no se guarda (su entrada fue hace más de 7 días o no se administra), pero se marca para no volver a leerlo
                 continue
             if not await supabase_client.guardar_registro_huesped(reg):
                 raise ErrorCorreo("Leí los correos pero no pude guardar los registros (¿falta crear la tabla registros_huespedes?).")
