@@ -431,3 +431,33 @@ def test_flujo_rechaza_mas_conexiones_del_maximo(monkeypatch):
     with pytest.raises(HTTPException) as e:
         asyncio.run(ic.eventos_entradas("k"))
     assert e.value.status_code == 503
+
+
+def test_clave_de_uso_solo_sirve_para_consultar_y_marcar(monkeypatch):
+    """La clave de uso abre calendario y entradas del día, pero nunca edición de calendarios ni de propiedades."""
+    from fastapi import HTTPException
+    from app import admin as admin_mod
+    monkeypatch.setattr(admin_mod.settings, "ADMIN_API_KEY", "clave-admin-de-prueba")
+    monkeypatch.setenv("ZAFIRO_CLAVE_USO", "clave-uso-de-prueba")
+    ic._verificar_lectura("clave-uso-de-prueba")   # consulta: permitida
+    ic._verificar_lectura("clave-admin-de-prueba")  # el admin también puede
+    for mala in (None, "", "otra"):
+        with pytest.raises(HTTPException) as e:
+            ic._verificar_lectura(mala)
+        assert e.value.status_code == 403
+    with pytest.raises(HTTPException) as e:  # edición: la clave de uso NO pasa
+        ic._verificar("clave-uso-de-prueba")
+    assert e.value.status_code == 403
+    with pytest.raises(HTTPException):  # ni las rutas de propiedades
+        admin_mod._verificar_admin_key("clave-uso-de-prueba")
+    ic._verificar("clave-admin-de-prueba")
+
+
+def test_sin_clave_de_uso_configurada_solo_entra_el_admin(monkeypatch):
+    from fastapi import HTTPException
+    from app import admin as admin_mod
+    monkeypatch.setattr(admin_mod.settings, "ADMIN_API_KEY", "clave-admin-de-prueba")
+    monkeypatch.delenv("ZAFIRO_CLAVE_USO", raising=False)
+    with pytest.raises(HTTPException):
+        ic._verificar_lectura("")
+    ic._verificar_lectura("clave-admin-de-prueba")

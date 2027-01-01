@@ -15,6 +15,8 @@ Seguridad: el enlace es una llave de lectura del calendario. Vive solo en esta t
 endpoints exigen X-Admin-Key y nunca lo devuelven completo (solo una versión enmascarada).
 """
 import asyncio
+import secrets
+import os
 import ipaddress
 import json
 import logging
@@ -473,6 +475,16 @@ def _verificar(x_admin_key: str | None) -> None:
     _verificar_admin_key(x_admin_key)
 
 
+def _verificar_lectura(x_admin_key: str | None) -> None:
+    """Endpoints de consulta y de uso diario (ver calendario, entradas, marcar «hecho», actualizar lecturas).
+    Acepta la clave de administrador o la «clave de uso» (ZAFIRO_CLAVE_USO), que NO sirve para editar nada:
+    todo lo que cambia propiedades, calendarios o configuración sigue usando solo `_verificar`."""
+    clave_uso = (os.getenv("ZAFIRO_CLAVE_USO") or "").strip()
+    if clave_uso and x_admin_key and secrets.compare_digest(x_admin_key.encode(), clave_uso.encode()):
+        return
+    _verificar(x_admin_key)
+
+
 def _publico(fila: dict) -> dict:
     """Fila sin el enlace completo."""
     return {
@@ -485,7 +497,7 @@ def _publico(fila: dict) -> dict:
 
 @router.get("/admin/calendarios")
 async def listar(x_admin_key: str | None = Header(default=None)):
-    _verificar(x_admin_key)
+    _verificar_lectura(x_admin_key)
     filas = await supabase_client.listar_calendarios_ical()
     if filas is None:
         raise HTTPException(status_code=502, detail="No se pudieron leer los calendarios.")
@@ -538,7 +550,7 @@ async def borrar(calendario_id: int, x_admin_key: str | None = Header(default=No
 @router.post("/admin/calendarios/sincronizar")
 async def sincronizar(x_admin_key: str | None = Header(default=None)):
     """Botón 'Actualizar ahora': lee todos los calendarios en segundo plano."""
-    _verificar(x_admin_key)
+    _verificar_lectura(x_admin_key)
     if _estado["corriendo"]:
         raise HTTPException(status_code=409, detail="Ya hay una lectura en curso.")
     asyncio.get_running_loop().create_task(sincronizar_todos())
@@ -547,7 +559,7 @@ async def sincronizar(x_admin_key: str | None = Header(default=None)):
 
 @router.get("/admin/calendarios/estado")
 async def estado(x_admin_key: str | None = Header(default=None)):
-    _verificar(x_admin_key)
+    _verificar_lectura(x_admin_key)
     return dict(_estado)
 
 
@@ -557,7 +569,7 @@ async def multicalendario(
     dias: int = Query(60, ge=7, le=180),
     x_admin_key: str | None = Header(default=None),
 ):
-    _verificar(x_admin_key)
+    _verificar_lectura(x_admin_key)
     try:
         inicio = date.fromisoformat(desde) if desde else date.today() - timedelta(days=3)
     except ValueError:
@@ -646,7 +658,7 @@ async def _flujo_eventos(espera: float = PING_SEGUNDOS):
 @router.get("/admin/entradas-hechas/eventos")
 async def eventos_entradas(x_admin_key: str | None = Header(default=None)):
     """Flujo de eventos en vivo: {clave, hecha} cada vez que alguien marca o desmarca una entrada."""
-    _verificar(x_admin_key)
+    _verificar_lectura(x_admin_key)
     if len(_suscriptores) >= MAX_SUSCRIPTORES:
         raise HTTPException(status_code=503, detail="Demasiadas conexiones abiertas.")
     return StreamingResponse(
@@ -657,7 +669,7 @@ async def eventos_entradas(x_admin_key: str | None = Header(default=None)):
 
 @router.get("/admin/entradas-hechas")
 async def listar_entradas_hechas(desde: str = Query(..., description="YYYY-MM-DD"), x_admin_key: str | None = Header(default=None)):
-    _verificar(x_admin_key)
+    _verificar_lectura(x_admin_key)
     try:
         date.fromisoformat(desde)
     except ValueError:
@@ -671,7 +683,7 @@ async def listar_entradas_hechas(desde: str = Query(..., description="YYYY-MM-DD
 @router.post("/admin/entradas-hechas")
 async def marcar_entrada(payload: dict, x_admin_key: str | None = Header(default=None)):
     """Body: {clave, hecha: true|false}. Marca o desmarca una entrada del día."""
-    _verificar(x_admin_key)
+    _verificar_lectura(x_admin_key)
     clave = payload.get("clave")
     dia = _validar_clave_entrada(clave)
     hecha = payload.get("hecha")

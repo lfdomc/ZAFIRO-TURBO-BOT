@@ -469,7 +469,7 @@ async def listar_registros(
     x_admin_key: str | None = Header(default=None),
 ):
     """Registros de huéspedes cuya entrada cae en [desde, desde+dias)."""
-    ical_calendarios._verificar(x_admin_key)
+    ical_calendarios._verificar_lectura(x_admin_key)
     try:
         inicio = date.fromisoformat(desde)
     except ValueError:
@@ -482,13 +482,13 @@ async def listar_registros(
 
 @router.get("/admin/registros/estado")
 async def estado(x_admin_key: str | None = Header(default=None)):
-    ical_calendarios._verificar(x_admin_key)
+    ical_calendarios._verificar_lectura(x_admin_key)
     return {**_estado, "configurado": configurado(), "horarios": horas_programadas(), "proxima_lectura": proxima_lectura().isoformat()}
 
 
 @router.post("/admin/registros/leer")
 async def leer_ahora(x_admin_key: str | None = Header(default=None)):
-    ical_calendarios._verificar(x_admin_key)
+    ical_calendarios._verificar_lectura(x_admin_key)
     if not configurado():
         raise HTTPException(status_code=400, detail="Faltan las variables ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE en Railway.")
     if _estado["corriendo"]:
