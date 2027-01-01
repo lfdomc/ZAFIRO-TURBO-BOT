@@ -11,14 +11,15 @@ ZAFIRO_CORREO_REMITENTE (info@zafiropm.com), ZAFIRO_CORREO_ETIQUETA (Zafiro-proc
 
 Los correos llegan cuando el huésped reserva y llena el formulario, semanas antes de la entrada, así que no se busca
 por fecha de llegada del correo sino por «todavía sin la etiqueta de procesado» (búsqueda de Gmail, X-GM-RAW).
-Al guardar un registro se le pone la etiqueta y se marca como leído; los que no se pudieron interpretar se dejan
-tal cual (sin etiqueta y sin leer) para que la administradora los vea.
+Al guardar un registro o un pago se le pone la etiqueta y se marca como leído. Los correos de Zafiro PM que no se reconocen
+o no se pueden interpretar se avisan en el panel (bloque «Pendientes») y se etiquetan «Zafiro-sin-identificar» sin marcarlos como leídos.
 
 Privacidad: solo se piden los correos del remitente y asunto de registros; se leen sin marcarlos como leídos;
 el contenido nunca se escribe en los logs; los registros se borran DIAS_CONSERVAR días después de la fecha de entrada (los de huéspedes que aún no entran se conservan).
 """
 import asyncio
 import email
+import hashlib
 import imaplib
 import logging
 import os
@@ -30,6 +31,7 @@ from email.utils import parsedate_to_datetime
 
 from bs4 import BeautifulSoup
 from fastapi import APIRouter, Header, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from app import ical_calendarios, supabase_client
 
@@ -40,13 +42,15 @@ ZONA_CR = timezone(timedelta(hours=-6))
 DIAS_BUSQUEDA = 120  # tope hacia atrás de la búsqueda (acota la primera lectura, cuando todo está sin etiqueta)
 DIAS_CONSERVAR = 7  # los registros se borran este número de días después de la fecha de entrada
 HORAS_POR_DEFECTO = (7, 19)  # hora de Costa Rica: 7 am (empiezan los ingresos) y 7 pm; además se puede leer a mano desde el panel
-ASUNTOS = ("Registro recibido", "Registro corregido")  # el segundo llega cuando el huésped corrige lo que había llenado
+DIAS_AVISOS = 14  # los avisos de correos sin identificar o de «falta la entrada» se muestran y se conservan este número de días
+ETIQUETA_SIN_IDENTIFICAR = "Zafiro-sin-identificar"
+DIAS_CONSERVAR_PAGOS = 3  # un pago pendiente se deja de mostrar este número de días después de la entrada
 MAX_MENSAJES = 200  # tope de correos nuevos por lectura
 MAX_BYTES_MENSAJE = 2_000_000
 
 _estado: dict = {
     "corriendo": False, "ultimo_intento": None, "ultimo_ok": None, "ultimo_error": None,
-    "mensajes_nuevos": 0, "guardados": 0, "ilegibles": 0, "aviso": None, "casas_sin_equivalencia": [],
+    "mensajes_nuevos": 0, "guardados": 0, "pagos_guardados": 0, "avisos_guardados": 0, "ilegibles": 0, "aviso": None, "casas_sin_equivalencia": [],
 }
 _vistos: set[str] = set()  # uid de los correos ya procesados desde que arrancó el servidor
 _tarea_bucle: asyncio.Task | None = None
@@ -263,6 +267,196 @@ def parsear_mensaje(raw: bytes) -> dict | None:
 
 
 # ------------------------------------------------------------
+# Avisos «Falta el pago · <casa> · <huésped> · llega en N días»
+# ------------------------------------------------------------
+_RE_ASUNTO_PAGO = re.compile(
+    r"^\s*Falta el pago\s*·\s*(?P<casa>.+?)\s*·\s*(?P<huesped>[^·]+?)\s*·\s*llega\s+(?P<cuando>hoy|ma[ñn]ana|en\s+\d+\s+d[ií]as?)\s*$", re.I)
+_RE_FALTA = re.compile(r"^Falta\s+(?P<mon>[A-Za-z]{3}|[$₡])\s*(?P<num>\d[\d.,]*)(?:\s*[·•\-]\s*(?P<canal>.+))?$", re.I)
+_RE_LLEGA = re.compile(r"Llega\s+(?P<cuando>hoy|ma[ñn]ana|en\s+\d+\s+d[ií]as?)(?:\s*\((?P<fecha>[^)]*)\))?", re.I)
+_ETIQUETAS_BLOQUE = ("cobros", "una reserva", "reservas sin", "mandale", "mandá", "ver en el calendario")
+
+
+def _asunto(raw: bytes) -> str:
+    try:
+        msg = email.message_from_bytes(raw, policy=policy.default)
+        return str(msg["Subject"] or "")
+    except Exception:
+        return ""
+
+
+def _es_aviso_de_pago(asunto: str) -> bool:
+    return _sin_tildes(asunto).strip().lower().startswith("falta el pago")
+
+
+def _dias_de(cuando: str) -> int:
+    c = _sin_tildes(cuando).lower()
+    if c.startswith("hoy"):
+        return 0
+    if c.startswith("manana"):
+        return 1
+    return int(re.sub(r"\D", "", c) or 0)
+
+
+def _monto(num: str) -> float | None:
+    """«679,65» -> 679.65; «1.234,50» -> 1234.5; «1,234.50» -> 1234.5."""
+    n = num.strip().strip(".,")
+    if not n:
+        return None
+    if "," in n and "." in n:
+        dec = "," if n.rfind(",") > n.rfind(".") else "."
+        n = n.replace("." if dec == "," else ",", "").replace(dec, ".")
+    elif "," in n:
+        n = n.replace(",", ".") if re.search(r",\d{1,2}$", n) else n.replace(",", "")
+    elif re.fullmatch(r"\d{1,3}(\.\d{3})+", n):
+        n = n.replace(".", "")  # «1.234» es mil doscientos treinta y cuatro
+    try:
+        return round(float(n), 2)
+    except ValueError:
+        return None
+
+
+def _moneda(m: str) -> str:
+    m = m.strip().upper()
+    return {"$": "USD", "₡": "CRC"}.get(m, m)
+
+
+def _texto_en_lineas(msg) -> str:
+    """Texto del aviso, una línea por bloque (los textos en negrita dentro de una frase no parten la línea)."""
+    plano = html = ""
+    for parte in msg.walk():
+        tipo = parte.get_content_type()
+        if tipo not in ("text/plain", "text/html"):
+            continue
+        try:
+            contenido = parte.get_content()
+        except (LookupError, UnicodeDecodeError):
+            continue
+        if tipo == "text/plain" and not plano:
+            plano = contenido
+        elif tipo == "text/html" and not html:
+            sopa = BeautifulSoup(contenido, "html.parser")
+            for etiqueta in sopa.find_all(["p", "div", "tr", "td", "th", "h1", "h2", "h3", "h4", "li", "table", "br"]):
+                etiqueta.insert_before("\n")
+                etiqueta.insert_after("\n")
+            html = sopa.get_text("")
+    for candidato in (plano, html):
+        if candidato and re.search(r"Falta\s+\S+\s*\d", candidato):
+            return candidato
+    return plano or html
+
+
+def _partir_casa_huesped(linea: str) -> tuple[str, str] | None:
+    partes = [p.strip() for p in linea.split("·") if p.strip()]
+    if len(partes) < 2:
+        return None
+    return " · ".join(partes[:-1]), partes[-1]
+
+
+def _fecha_de_llegada(cuando: str, fecha: str | None, ref: date) -> str | None:
+    if fecha:
+        dm = _dm(fecha)
+        if dm:
+            cands = [f for anio in (ref.year - 1, ref.year, ref.year + 1)
+                     if (f := _fecha_valida(anio, dm[2], dm[1])) and -2 <= (f - ref).days <= 400]
+            if cands:
+                return min(cands, key=lambda f: abs((f - ref).days)).isoformat()
+    return (ref + timedelta(days=_dias_de(cuando))).isoformat()
+
+
+def parsear_pago(raw: bytes) -> list[dict]:
+    """Convierte un aviso «Falta el pago» en una lista de pagos pendientes (normalmente uno). Vacía si no se entiende."""
+    msg = email.message_from_bytes(raw, policy=policy.default)
+    asunto = str(msg["Subject"] or "")
+    try:
+        recibido = parsedate_to_datetime(str(msg["Date"])).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        recibido = datetime.now(timezone.utc)
+    ref = recibido.astimezone(ZONA_CR).date()
+    del_asunto = _RE_ASUNTO_PAGO.match(asunto)
+    lineas = [re.sub(r"\s+", " ", l).strip() for l in _texto_en_lineas(msg).splitlines()]
+    lineas = [l for l in lineas if l]
+    bloques = []
+    for i, linea in enumerate(lineas):
+        f = _RE_FALTA.match(linea)
+        if not f:
+            continue
+        cabeza = None
+        for previa in reversed(lineas[max(0, i - 3):i]):
+            if "·" in previa and not previa.lower().startswith(_ETIQUETAS_BLOQUE) and not _RE_FALTA.match(previa):
+                cabeza = _partir_casa_huesped(previa)
+                break
+        llega = None
+        for sig in lineas[i + 1:i + 4]:
+            llega = _RE_LLEGA.search(sig)
+            if llega:
+                break
+        bloques.append((cabeza, f, llega))
+    resultado, vistos = [], set()
+
+    def agregar(casa: str, huesped: str, cuando: str | None, fecha: str | None, monto: float | None, moneda: str, canal: str):
+        if cuando is None:
+            return
+        entrada = _fecha_de_llegada(cuando, fecha, ref)
+        if not entrada:
+            return
+        destino = _equivalencia(casa)
+        property_id, unit_id = destino if destino else ("", "")
+        slug = property_id or re.sub(r"[^a-z0-9]+", "-", _sin_tildes(casa).lower()).strip("-") or "sin-casa"
+        quien = re.sub(r"[^a-z0-9]+", "-", _sin_tildes(huesped).lower()).strip("-") or "sin-nombre"
+        clave = "|".join(["pago", slug, unit_id, entrada, quien])
+        if clave in vistos:
+            return
+        vistos.add(clave)
+        resultado.append({
+            "clave": clave, "property_id": property_id, "unit_id": unit_id, "casa": casa[:120], "huesped": huesped[:120],
+            "entrada": entrada, "monto": monto, "moneda": moneda[:8], "canal": canal[:40], "recibido_en": recibido.isoformat(),
+        })
+
+    for cabeza, f, llega in bloques:
+        casa, huesped = cabeza if cabeza else ((del_asunto.group("casa"), del_asunto.group("huesped")) if del_asunto else ("", ""))
+        if not casa:
+            continue
+        cuando = llega.group("cuando") if llega else (del_asunto.group("cuando") if del_asunto else None)
+        agregar(casa.strip(), huesped.strip(), cuando, llega.group("fecha") if llega else None,
+                _monto(f.group("num")), _moneda(f.group("mon")), (f.group("canal") or "").strip())
+    if not resultado and del_asunto:  # el cuerpo no se entendió: al menos se avisa con lo que dice el asunto
+        agregar(del_asunto.group("casa").strip(), del_asunto.group("huesped").strip(), del_asunto.group("cuando"), None, None, "", "")
+    return resultado
+
+
+# ------------------------------------------------------------
+# Clasificación de todos los correos del remitente
+# ------------------------------------------------------------
+def clasificar_asunto(asunto: str) -> str:
+    """registro | pago | reserva_nueva | falta_entrada | sin_identificar"""
+    a = _sin_tildes(asunto).strip().lower()
+    if a.startswith(("registro recibido", "registro corregido")):
+        return "registro"
+    if a.startswith("falta el pago"):
+        return "pago"
+    if a.startswith(("reserva nueva", "tenemos una nueva reserva")):
+        return "reserva_nueva"  # ya llega por el calendario y el portal; solo se etiqueta
+    if a.startswith("falta la entrada"):
+        return "falta_entrada"
+    return "sin_identificar"
+
+
+def armar_aviso(raw: bytes, tipo: str) -> dict:
+    """Aviso para el panel con el asunto y la fecha del correo (nunca el cuerpo)."""
+    msg = email.message_from_bytes(raw, policy=policy.default)
+    asunto = re.sub(r"\s+", " ", str(msg["Subject"] or "(sin asunto)")).strip()[:200]
+    try:
+        recibido = parsedate_to_datetime(str(msg["Date"])).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        recibido = datetime.now(timezone.utc)
+    base = str(msg["Message-ID"] or "") or f"{asunto}|{recibido.isoformat()}"
+    return {
+        "clave": "aviso|" + hashlib.sha1(base.encode("utf-8", "ignore")).hexdigest()[:20],
+        "tipo": tipo, "asunto": asunto, "recibido_en": recibido.isoformat(),
+    }
+
+
+# ------------------------------------------------------------
 # Lectura del buzón (IMAP)
 # ------------------------------------------------------------
 _MESES_IMAP = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -301,8 +495,7 @@ def _abrir(solo_lectura: bool):
 
 def _consulta_gmail() -> str:
     remitente = os.getenv("ZAFIRO_CORREO_REMITENTE", "info@zafiropm.com")
-    asuntos = " OR ".join(f'subject:"{a}"' for a in ASUNTOS)
-    q = f'from:{remitente} ({asuntos}) -label:{_etiqueta()} newer_than:{DIAS_BUSQUEDA}d'
+    q = f'from:{remitente} -label:{_etiqueta()} -label:{ETIQUETA_SIN_IDENTIFICAR} newer_than:{DIAS_BUSQUEDA}d'
     return '"' + q.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
@@ -328,16 +521,18 @@ def _leer_imap(ya_vistos: set[str]) -> list[tuple[str, bytes]]:
             pass
 
 
-def _marcar_procesados(uids: list[str]) -> int:
-    """Bloqueante. Pone la etiqueta de procesado y marca como leídos los correos ya guardados. Devuelve cuántos marcó."""
+def _marcar(uids: list[str], etiqueta: str, leido: bool) -> int:
+    """Bloqueante. Pone `etiqueta` (y marca como leídos si `leido`) a los correos. Devuelve cuántos marcó."""
     if not uids:
         return 0
     imap = _abrir(solo_lectura=False)
     hechos = 0
     try:
         for uid in uids:
-            t1, _ = imap.uid("STORE", uid, "+X-GM-LABELS", f'("{_etiqueta()}")')
-            t2, _ = imap.uid("STORE", uid, "+FLAGS", "(\\Seen)")
+            t1, _ = imap.uid("STORE", uid, "+X-GM-LABELS", f'("{etiqueta}")')
+            t2 = "OK"
+            if leido:
+                t2, _ = imap.uid("STORE", uid, "+FLAGS", "(\\Seen)")
             if t1 == "OK" and t2 == "OK":
                 hechos += 1
         return hechos
@@ -346,6 +541,16 @@ def _marcar_procesados(uids: list[str]) -> int:
             imap.logout()
         except Exception:
             pass
+
+
+def _marcar_procesados(uids: list[str], leido: bool = True) -> int:
+    """Etiqueta de procesado; los registros y pagos además se marcan como leídos."""
+    return _marcar(uids, _etiqueta(), leido)
+
+
+def _marcar_sin_identificar(uids: list[str]) -> int:
+    """Etiqueta «Zafiro-sin-identificar» y se dejan sin leer para que se vean en Gmail."""
+    return _marcar(uids, ETIQUETA_SIN_IDENTIFICAR, False)
 
 
 async def sincronizar() -> dict:
@@ -365,16 +570,31 @@ async def sincronizar() -> dict:
         )
         mensajes = await asyncio.to_thread(_leer_imap, set(_vistos))
         logger.info(f"Lector de correo de registros: {len(mensajes)} correo(s) nuevo(s) sin etiqueta de procesado")
-        registros, ilegibles = [], 0
+        registros, pagos, avisos, ilegibles = [], [], [], 0
+        silenciosos: list[str] = []  # correos conocidos que no necesitan aviso: solo se etiquetan (sin marcar como leídos)
+        limite_avisos = datetime.now(timezone.utc) - timedelta(days=DIAS_AVISOS)
         for uid, raw in mensajes:
+            tipo = clasificar_asunto(_asunto(raw))
             try:
-                reg = parsear_mensaje(raw)
+                if tipo == "registro":
+                    reg = parsear_mensaje(raw)
+                    if reg:
+                        registros.append((uid, reg))
+                        continue
+                elif tipo == "pago":
+                    items = parsear_pago(raw)
+                    if items:
+                        pagos.append((uid, items))
+                        continue
+                elif tipo == "reserva_nueva":
+                    silenciosos.append(uid)
+                    continue
+                if tipo in ("registro", "pago"):
+                    ilegibles += 1
+                    tipo = "sin_identificar"  # conocido por el asunto pero no se pudo leer: también se avisa
+                avisos.append((uid, armar_aviso(raw, tipo)))
             except Exception as e:  # nunca se registra el contenido del correo
-                logger.warning(f"Correo de registro ilegible ({type(e).__name__})")
-                reg = None
-            if reg:
-                registros.append((uid, reg))
-            else:
+                logger.warning(f"Correo de {tipo} ilegible ({type(e).__name__})")
                 ilegibles += 1
         registros.sort(key=lambda t: t[1]["recibido_en"])  # si un huésped reenvía el registro, gana el más reciente
         limite = (datetime.now(ZONA_CR).date() - timedelta(days=DIAS_CONSERVAR)).isoformat()
@@ -387,20 +607,55 @@ async def sincronizar() -> dict:
                 raise ErrorCorreo("Leí los correos pero no pude guardar los registros (¿falta crear la tabla registros_huespedes?).")
             guardados += 1
             a_marcar.append(uid)
-        aviso = None
+        # Avisos de pago: si no se pueden guardar (p. ej. falta la tabla) no se bloquea lo demás y esos correos quedan sin marcar.
+        limite_pagos = (datetime.now(ZONA_CR).date() - timedelta(days=DIAS_CONSERVAR_PAGOS)).isoformat()
+        pagos_guardados, avisos_problema = 0, []
+        pagos.sort(key=lambda t: t[1][0]["recibido_en"])  # si llega otro aviso del mismo pago, gana el más reciente
+        for uid, items in pagos:
+            ok = True
+            for it in items:
+                if it["entrada"] < limite_pagos:
+                    continue
+                if await supabase_client.guardar_pago_pendiente(it):
+                    pagos_guardados += 1
+                else:
+                    ok = False
+                    break
+            if ok:
+                a_marcar.append(uid)
+            else:
+                avisos_problema.append("No pude guardar los pagos pendientes (¿falta crear la tabla pagos_pendientes en Supabase?).")
+        # Avisos del correo (sin identificar, «falta la entrada»): se guardan para el panel y se etiquetan aparte.
+        avisos_guardados, sin_identificar_uids, falta_entrada_uids = 0, [], []
+        for uid, av in avisos:
+            reciente = datetime.fromisoformat(av["recibido_en"]) >= limite_avisos
+            if reciente and not await supabase_client.guardar_aviso_correo(av):
+                avisos_problema.append("No pude guardar los avisos del correo (¿falta crear la tabla avisos_correo en Supabase?).")
+                continue
+            avisos_guardados += 1 if reciente else 0
+            (falta_entrada_uids if av["tipo"] == "falta_entrada" else sin_identificar_uids).append(uid)
+        aviso = avisos_problema[0] if avisos_problema else None
         try:
             marcados = await asyncio.to_thread(_marcar_procesados, a_marcar)
-            if marcados < len(a_marcar):
-                aviso = f"Guardé los registros pero solo pude marcar {marcados} de {len(a_marcar)} correos como procesados."
+            marcados_otros = await asyncio.to_thread(_marcar_procesados, silenciosos + falta_entrada_uids, False)
+            marcados_otros += await asyncio.to_thread(_marcar_sin_identificar, sin_identificar_uids)
+            total_otros = len(silenciosos) + len(falta_entrada_uids) + len(sin_identificar_uids)
+            if marcados < len(a_marcar) or marcados_otros < total_otros:
+                aviso = f"Guardé lo leído pero solo pude marcar {marcados + marcados_otros} de {len(a_marcar) + total_otros} correos."
         except (ErrorCorreo, imaplib.IMAP4.error, OSError) as e:
-            aviso = f"Guardé los registros pero no pude marcar los correos como procesados ({type(e).__name__})."
+            aviso = f"Guardé lo leído pero no pude marcar los correos como procesados ({type(e).__name__})."
         if aviso:
             logger.warning(f"Lector de correo de registros: {aviso}")
         _vistos.update(uid for uid, _ in mensajes)
         await supabase_client.borrar_registros_huespedes_antes(limite)
-        logger.info(f"Lector de correo de registros: {guardados} registro(s) guardado(s), {ilegibles} sin interpretar, {len(a_marcar)} marcado(s) como procesado(s)")
+        await supabase_client.borrar_pagos_pendientes_antes(limite_pagos)
+        await supabase_client.borrar_avisos_correo_antes((datetime.now(timezone.utc) - timedelta(days=DIAS_AVISOS)).isoformat())
+        logger.info(
+            f"Lector de correo de registros: {guardados} registro(s), {pagos_guardados} pago(s) pendiente(s) y {avisos_guardados} aviso(s) guardado(s), "
+            f"{ilegibles} sin interpretar, {len(a_marcar)} procesado(s), {len(sin_identificar_uids)} sin identificar"
+        )
         _estado.update(
-            ultimo_ok=datetime.now(timezone.utc).isoformat(), ultimo_error=None, mensajes_nuevos=len(mensajes), guardados=guardados,
+            ultimo_ok=datetime.now(timezone.utc).isoformat(), ultimo_error=None, mensajes_nuevos=len(mensajes), guardados=guardados, pagos_guardados=pagos_guardados, avisos_guardados=avisos_guardados,
             ilegibles=ilegibles, aviso=aviso, casas_sin_equivalencia=sorted({r["casa"] for _, r in registros if not r["property_id"]}),
         )
     except ErrorCorreo as e:
@@ -508,3 +763,34 @@ async def leer_ahora(x_admin_key: str | None = Header(default=None)):
     if _estado["corriendo"]:
         raise HTTPException(status_code=409, detail="Ya hay una lectura en curso.")
     return {**await sincronizar(), "configurado": True}
+
+
+@router.get("/admin/pendientes")
+async def listar_pendientes(x_admin_key: str | None = Header(default=None)):
+    """Pagos pendientes y avisos del correo (sin identificar, «falta la entrada»)."""
+    ical_calendarios._verificar_lectura(x_admin_key)
+    hoy = datetime.now(ZONA_CR).date()
+    pagos = await supabase_client.listar_pagos_pendientes((hoy - timedelta(days=DIAS_CONSERVAR_PAGOS)).isoformat())
+    if pagos is None:
+        raise HTTPException(status_code=502, detail="No se pudieron leer los pagos pendientes (¿falta crear la tabla pagos_pendientes en Supabase?).")
+    avisos = await supabase_client.listar_avisos_correo((datetime.now(timezone.utc) - timedelta(days=DIAS_AVISOS)).isoformat())
+    return {"pagos": pagos, "avisos": avisos or [], "avisos_disponibles": avisos is not None}
+
+
+class DescartarPendiente(BaseModel):
+    clave: str = Field(min_length=1, max_length=300)
+
+
+@router.post("/admin/pendientes/descartar")
+async def descartar_pendiente(datos: DescartarPendiente, x_admin_key: str | None = Header(default=None)):
+    """«Ya pagó» / «Visto»: quita el pendiente de la lista. Si Zafiro PM vuelve a avisar del pago, reaparece."""
+    ical_calendarios._verificar_lectura(x_admin_key)
+    if datos.clave.startswith("pago|"):
+        ok = await supabase_client.borrar_pago_pendiente(datos.clave)
+    elif datos.clave.startswith("aviso|"):
+        ok = await supabase_client.borrar_aviso_correo(datos.clave)
+    else:
+        raise HTTPException(status_code=400, detail="Clave inválida.")
+    if not ok:
+        raise HTTPException(status_code=502, detail="No se pudo quitar el pendiente.")
+    return {"ok": True}

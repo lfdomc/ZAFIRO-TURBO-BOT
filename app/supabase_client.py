@@ -1764,3 +1764,137 @@ async def borrar_registros_huespedes_antes(entrada: str) -> None:
             )
     except Exception as e:
         logger.warning(f"Fallo limpiando registros_huespedes: {type(e).__name__}")
+
+
+async def guardar_pago_pendiente(pago: dict) -> bool:
+    """Upsert por clave: cada aviso nuevo del mismo pago actualiza el anterior."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{_base_url()}/rest/v1/pagos_pendientes?on_conflict=clave",
+                json=pago,
+                headers={**_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+            )
+        if resp.status_code in (200, 201, 204):
+            return True
+        logger.error(f"Error guardando pagos_pendientes: HTTP {resp.status_code}")
+    except Exception as e:
+        logger.error(f"Fallo guardando pagos_pendientes: {type(e).__name__}")
+    return False
+
+
+async def listar_pagos_pendientes(entrada_desde: str) -> list[dict] | None:
+    """Pagos pendientes con entrada desde `entrada_desde` (YYYY-MM-DD). None si falla la lectura."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{_base_url()}/rest/v1/pagos_pendientes",
+                params=[
+                    ("select", "clave,property_id,unit_id,casa,huesped,entrada,monto,moneda,canal,recibido_en"),
+                    ("entrada", f"gte.{entrada_desde}"),
+                    ("order", "entrada.asc"),
+                    ("limit", "200"),
+                ],
+                headers=_headers(),
+            )
+        if resp.status_code != 200:
+            logger.error(f"Error listando pagos_pendientes: HTTP {resp.status_code}")
+            return None
+        return resp.json()
+    except Exception as e:
+        logger.error(f"Fallo listando pagos_pendientes: {type(e).__name__}")
+        return None
+
+
+async def borrar_pago_pendiente(clave: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.delete(
+                f"{_base_url()}/rest/v1/pagos_pendientes",
+                params={"clave": f"eq.{clave}"},
+                headers={**_headers(), "Prefer": "return=minimal"},
+            )
+        return resp.status_code in (200, 204)
+    except Exception as e:
+        logger.error(f"Fallo borrando pagos_pendientes: {type(e).__name__}")
+        return False
+
+
+async def borrar_pagos_pendientes_antes(entrada: str) -> None:
+    """Retención: borra los pagos pendientes cuya entrada es anterior a `entrada` (YYYY-MM-DD)."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            await client.delete(
+                f"{_base_url()}/rest/v1/pagos_pendientes",
+                params={"entrada": f"lt.{entrada}"},
+                headers={**_headers(), "Prefer": "return=minimal"},
+            )
+    except Exception as e:
+        logger.warning(f"Fallo limpiando pagos_pendientes: {type(e).__name__}")
+
+
+async def guardar_aviso_correo(aviso: dict) -> bool:
+    """Upsert por clave (derivada del Message-ID): un mismo correo no genera dos avisos."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{_base_url()}/rest/v1/avisos_correo?on_conflict=clave",
+                json=aviso,
+                headers={**_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"},
+            )
+        if resp.status_code in (200, 201, 204):
+            return True
+        logger.error(f"Error guardando avisos_correo: HTTP {resp.status_code}")
+    except Exception as e:
+        logger.error(f"Fallo guardando avisos_correo: {type(e).__name__}")
+    return False
+
+
+async def listar_avisos_correo(recibido_desde: str) -> list[dict] | None:
+    """Avisos recibidos desde `recibido_desde` (ISO). None si falla la lectura."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.get(
+                f"{_base_url()}/rest/v1/avisos_correo",
+                params=[
+                    ("select", "clave,tipo,asunto,recibido_en"),
+                    ("recibido_en", f"gte.{recibido_desde}"),
+                    ("order", "recibido_en.desc"),
+                    ("limit", "100"),
+                ],
+                headers=_headers(),
+            )
+        if resp.status_code != 200:
+            logger.error(f"Error listando avisos_correo: HTTP {resp.status_code}")
+            return None
+        return resp.json()
+    except Exception as e:
+        logger.error(f"Fallo listando avisos_correo: {type(e).__name__}")
+        return None
+
+
+async def borrar_aviso_correo(clave: str) -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.delete(
+                f"{_base_url()}/rest/v1/avisos_correo",
+                params={"clave": f"eq.{clave}"},
+                headers={**_headers(), "Prefer": "return=minimal"},
+            )
+        return resp.status_code in (200, 204)
+    except Exception as e:
+        logger.error(f"Fallo borrando avisos_correo: {type(e).__name__}")
+        return False
+
+
+async def borrar_avisos_correo_antes(recibido: str) -> None:
+    """Retención: borra los avisos recibidos antes de `recibido` (ISO)."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            await client.delete(
+                f"{_base_url()}/rest/v1/avisos_correo",
+                params={"recibido_en": f"lt.{recibido}"},
+                headers={**_headers(), "Prefer": "return=minimal"},
+            )
+    except Exception as e:
+        logger.warning(f"Fallo limpiando avisos_correo: {type(e).__name__}")

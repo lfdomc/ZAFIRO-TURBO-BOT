@@ -62,3 +62,36 @@ create index if not exists registros_huespedes_entrada_idx on public.registros_h
 create index if not exists registros_huespedes_salida_idx on public.registros_huespedes (salida);
 
 alter table public.registros_huespedes enable row level security;
+
+-- Pagos pendientes: avisos «Falta el pago · casa · huésped · llega en N días» que manda Zafiro PM por correo.
+-- Datos sensibles (nombre y monto): solo el backend (service role) los lee; RLS activa y sin políticas.
+-- Se dejan de mostrar 3 días después de la entrada. La clave es "pago|<property>|<unit>|<entrada>|<huésped>".
+create table if not exists public.pagos_pendientes (
+  clave       text primary key,
+  property_id text not null default '',
+  unit_id     text not null default '',
+  casa        text not null,
+  huesped     text not null default '',
+  entrada     date not null,
+  monto       numeric,
+  moneda      text not null default '',
+  canal       text not null default '',
+  recibido_en timestamptz not null
+);
+
+create index if not exists pagos_pendientes_entrada_idx on public.pagos_pendientes (entrada);
+
+alter table public.pagos_pendientes enable row level security;
+
+-- Avisos del correo de Zafiro PM: correos sin identificar o «Falta la entrada…». Solo se guarda el asunto y la fecha (nunca el cuerpo).
+-- RLS activa y sin políticas: solo el backend (service role) los lee. Se borran a los 14 días.
+create table if not exists public.avisos_correo (
+  clave       text primary key,
+  tipo        text not null,
+  asunto      text not null,
+  recibido_en timestamptz not null
+);
+
+create index if not exists avisos_correo_recibido_idx on public.avisos_correo (recibido_en);
+
+alter table public.avisos_correo enable row level security;

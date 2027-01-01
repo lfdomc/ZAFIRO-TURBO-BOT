@@ -9,6 +9,33 @@ import pytest
 
 from app import registros_correo as rc, supabase_client
 
+AVISOS, PAGOS, SIN_ID, ETIQUETADOS_SIN_LEER = [], [], [], []
+
+
+@pytest.fixture(autouse=True)
+def _sin_red(monkeypatch):
+    """Ninguna prueba toca Supabase ni Gmail: se registran las llamadas."""
+    for lista in (AVISOS, PAGOS, SIN_ID, ETIQUETADOS_SIN_LEER):
+        lista.clear()
+
+    async def guardar_pago(p):
+        PAGOS.append(p)
+        return True
+
+    async def guardar_aviso(a):
+        AVISOS.append(a)
+        return True
+
+    async def nada(*a, **k):
+        return None
+
+    monkeypatch.setattr(supabase_client, "guardar_pago_pendiente", guardar_pago)
+    monkeypatch.setattr(supabase_client, "guardar_aviso_correo", guardar_aviso)
+    monkeypatch.setattr(supabase_client, "borrar_pagos_pendientes_antes", nada)
+    monkeypatch.setattr(supabase_client, "borrar_avisos_correo_antes", nada)
+    monkeypatch.setattr(rc, "_marcar_sin_identificar", lambda uids: (SIN_ID.extend(uids), len(uids))[1])
+
+
 TEXTO = """Alonso Ejemplo Uno llenó el registro
 Casa Oasis Apto #2 · jue 31 dic → dom 3 ene
 
@@ -113,11 +140,12 @@ def test_sincronizar_guarda_y_conserva_lo_anterior_si_falla(monkeypatch):
     monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "abcd efgh ijkl mnop")
     rc._vistos.clear()
     marcados = []
-    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: (marcados.extend(uids), len(uids))[1])
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids, leido=True: (marcados.extend(uids), len(uids))[1])
     monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("7", _correo()), ("8", _correo(texto="otro correo"))])
     est = asyncio.run(rc.sincronizar())
     assert est["ultimo_error"] is None and est["guardados"] == 1 and est["ilegibles"] == 1
-    assert marcados == ["7"]  # el ilegible se deja sin etiqueta y sin leer
+    assert marcados == ["7"]  # el correo desconocido no se marca como procesado: se avisa y se etiqueta aparte
+    assert [a["tipo"] for a in AVISOS] == ["sin_identificar"] and SIN_ID == ["8"]
     assert len(guardados) == 1 and len(borrados) == 1
     assert rc._vistos == {"7", "8"}
 
@@ -154,7 +182,7 @@ def test_no_guarda_casas_no_administradas(monkeypatch):
     rc._vistos.clear()
     monkeypatch.setattr(rc.ical_calendarios, "PROPIEDADES_NO_ADMINISTRADAS", {"villa-verde"})
     marcados = []
-    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: (marcados.extend(uids), len(uids))[1])
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids, leido=True: (marcados.extend(uids), len(uids))[1])
     monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("1", _correo())])
     asyncio.run(rc.sincronizar())
     assert guardados == [] and marcados == ["1"]
@@ -164,7 +192,8 @@ def test_consulta_gmail_busca_lo_que_no_tiene_etiqueta(monkeypatch):
     monkeypatch.delenv("ZAFIRO_CORREO_ETIQUETA", raising=False)
     q = rc._consulta_gmail()
     assert q.startswith('"') and q.endswith('"')
-    assert "-label:Zafiro-procesado" in q and 'subject:\\"Registro recibido\\"' in q and 'subject:\\"Registro corregido\\"' in q and " OR " in q and "from:info@zafiropm.com" in q
+    assert "-label:Zafiro-procesado" in q and "-label:Zafiro-sin-identificar" in q and "from:info@zafiropm.com" in q
+    assert "subject" not in q  # se leen todos los correos del remitente y se clasifican por asunto
 
 
 def test_un_fallo_al_marcar_no_pierde_lo_guardado(monkeypatch):
@@ -177,7 +206,7 @@ def test_un_fallo_al_marcar_no_pierde_lo_guardado(monkeypatch):
     async def borrar(salida):
         return None
 
-    def no_marca(uids):
+    def no_marca(uids, leido=True):
         raise rc.ErrorCorreo("sin permiso")
 
     monkeypatch.setattr(supabase_client, "guardar_registro_huesped", guardar)
@@ -208,7 +237,7 @@ def test_no_guarda_registros_cuyo_retiro_ya_vencio(monkeypatch):
     monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
     rc._vistos.clear()
     marcados = []
-    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: (marcados.extend(uids), len(uids))[1])
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids, leido=True: (marcados.extend(uids), len(uids))[1])
     # correo viejo: estadía terminada en enero de 2026 (hoy real es posterior)
     viejo = _correo(fecha=datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc)).replace(b"jue 31 dic", b"vie 2 ene").replace(b"dom 3 ene", b"lun 5 ene")
     monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("5", viejo)])
@@ -241,7 +270,7 @@ def test_se_conserva_un_registro_futuro_y_uno_de_hace_pocos_dias(monkeypatch):
     monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
     monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
     rc._vistos.clear()
-    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: len(uids))
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids, leido=True: len(uids))
     ahora = datetime.now(timezone.utc)
     futuro, reciente, viejo = hoy + timedelta(days=40), hoy - timedelta(days=5), hoy - timedelta(days=9)
     monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [
@@ -295,7 +324,7 @@ def test_si_original_y_correccion_llegan_juntos_gana_la_correccion(monkeypatch):
     monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
     monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "abcd efgh ijkl mnop")
     rc._vistos.clear()
-    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: len(uids))
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids, leido=True: len(uids))
     corregido = _correo(_texto_corregido(), fecha=datetime(2026, 12, 31, 8, 0, tzinfo=timezone.utc), asunto=ASUNTO_CORREGIDO)
     # Gmail puede devolverlos en cualquier orden: el correo más reciente debe guardarse al final.
     monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("9", corregido), ("4", _correo())])
@@ -319,3 +348,119 @@ def test_listado_muestra_solo_el_registro_mas_reciente_por_casa_y_entrada(monkey
     out = asyncio.run(rc.listar_registros(desde="2027-01-01", dias=14, x_admin_key="x"))["registros"]
     claves = sorted(f["clave"] for f in out)
     assert claves == ["a|u|2027-01-05|2027-01-07", "sin-casa||2027-01-05|2027-01-07"]
+
+
+HTML_PAGO = (
+    "<html><body><table><tr><td>Cobros</td></tr><tr><td><h1>Una reserva sin pagar</h1>"
+    "<p><b>Praia 37 · 2BR · Huésped Ejemplo</b></p><p>Falta <b>USD 679,65</b> · VRBO</p>"
+    "<p>Llega en 4 días (4 ene)</p><p>Mandale el link de pago por WhatsApp o por correo.</p>"
+    "<a href='#'>Ver en el calendario</a></td></tr></table></body></html>"
+)
+ASUNTO_PAGO = "Falta el pago · Praia 37 · 2BR · Huésped Ejemplo · llega en 4 días"
+FECHA_PAGO = datetime(2026, 12, 31, 20, 0, tzinfo=timezone.utc)  # 2:00 p.m. en Costa Rica
+
+
+def _correo_pago(html=HTML_PAGO, asunto=ASUNTO_PAGO):
+    return _correo("Tu cliente de correo no muestra HTML.", html=html, fecha=FECHA_PAGO, asunto=asunto)
+
+
+def test_parsear_pago_lee_casa_huesped_monto_canal_y_fecha():
+    items = rc.parsear_pago(_correo_pago())
+    assert len(items) == 1
+    p = items[0]
+    assert (p["property_id"], p["unit_id"]) == ("praia", "praia37")
+    assert p["casa"] == "Praia 37 · 2BR" and p["huesped"] == "Huésped Ejemplo"
+    assert p["monto"] == 679.65 and p["moneda"] == "USD" and p["canal"] == "VRBO"
+    assert p["entrada"] == "2027-01-04"
+    assert p["clave"] == "pago|praia|praia37|2027-01-04|huesped-ejemplo"
+
+
+def test_parsear_pago_sin_entender_el_cuerpo_usa_el_asunto():
+    items = rc.parsear_pago(_correo_pago(html="<p>Formato nuevo que no se entiende</p>"))
+    assert len(items) == 1 and items[0]["monto"] is None and items[0]["entrada"] == "2027-01-04"
+    assert rc.parsear_pago(_correo_pago(html="<p>nada</p>", asunto="Otro asunto")) == []
+
+
+def test_monto_acepta_coma_y_punto_decimal():
+    assert rc._monto("679,65") == 679.65 and rc._monto("1.234,50") == 1234.5 and rc._monto("1,234.50") == 1234.5
+    assert rc._monto("1.234") == 1234.0 and rc._monto("890.00") == 890.0 and rc._monto("890") == 890.0
+
+
+def test_clasificar_asunto():
+    c = rc.clasificar_asunto
+    assert c("Registro recibido · Casa X · jue 31 dic") == "registro" and c("Registro corregido · Casa X") == "registro"
+    assert c(ASUNTO_PAGO) == "pago"
+    assert c("Reserva nueva · Casa Mistica · vie, 29 ene 2027 · Directa") == "reserva_nueva"
+    assert c("Tenemos una nueva reserva de Owner.") == "reserva_nueva"
+    assert c("Falta la entrada de 2 llegadas de hoy o mañana") == "falta_entrada"
+    assert c("Cualquier otra cosa") == "sin_identificar" and c("") == "sin_identificar"
+
+
+def test_sincronizar_procesa_lo_conocido_y_avisa_de_lo_desconocido(monkeypatch):
+    async def guardar(reg):
+        return True
+
+    async def nada(*a, **k):
+        return None
+
+    monkeypatch.setattr(supabase_client, "guardar_registro_huesped", guardar)
+    monkeypatch.setattr(supabase_client, "borrar_registros_huespedes_antes", nada)
+    monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
+    monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
+    rc._vistos.clear()
+    llamadas = []
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids, leido=True: (llamadas.append((list(uids), leido)), len(uids))[1])
+    hoy = datetime.now(timezone.utc)
+    reciente = lambda asunto: _correo("texto", fecha=hoy, asunto=asunto)
+    mensajes = [
+        ("1", _correo()),
+        ("2", _correo_pago()),
+        ("3", reciente("Reserva nueva · Casa Mistica · vie, 29 ene 2027 · Directa")),
+        ("4", reciente("Falta la entrada de 2 llegadas de hoy o mañana")),
+        ("5", reciente("Algo que nunca vi")),
+        ("6", _correo(fecha=datetime(2025, 1, 2, 12, 0, tzinfo=timezone.utc), asunto="Algo viejo que nunca vi")),
+    ]
+    monkeypatch.setattr(rc, "_leer_imap", lambda vistos: mensajes)
+    est = asyncio.run(rc.sincronizar())
+    assert est["ultimo_error"] is None and est["guardados"] == 1 and est["pagos_guardados"] == 1
+    assert llamadas[0] == (["1", "2"], True)  # registro y pago: etiqueta de procesado y leídos
+    assert len(PAGOS) == 1 and PAGOS[0]["entrada"] == "2027-01-04"
+    tipos = sorted(a["tipo"] for a in AVISOS)
+    assert tipos == ["falta_entrada", "sin_identificar"]  # el correo viejo se etiqueta en silencio, sin aviso
+    assert sorted(SIN_ID) == ["5", "6"]  # los desconocidos quedan con la etiqueta aparte
+    assert (["3", "4"], False) in llamadas  # la reserva nueva y «falta la entrada» se etiquetan sin marcarlos como leídos
+
+
+def test_si_no_se_puede_guardar_el_aviso_no_se_etiqueta_y_se_avisa(monkeypatch):
+    async def nada(*a, **k):
+        return None
+
+    async def falla(a):
+        return False
+
+    monkeypatch.setattr(supabase_client, "guardar_aviso_correo", falla)
+    monkeypatch.setattr(supabase_client, "borrar_registros_huespedes_antes", nada)
+    monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
+    monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
+    rc._vistos.clear()
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids, leido=True: len(uids))
+    monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("5", _correo("texto", fecha=datetime.now(timezone.utc), asunto="Algo que nunca vi"))])
+    est = asyncio.run(rc.sincronizar())
+    assert SIN_ID == [] and "avisos_correo" in (est["aviso"] or "")
+
+
+def test_descartar_pendiente_valida_la_clave(monkeypatch):
+    from fastapi import HTTPException
+    borrados = []
+
+    async def borrar_pago(c):
+        borrados.append(c)
+        return True
+
+    monkeypatch.setattr(rc.ical_calendarios, "_verificar_lectura", lambda k: None)
+    monkeypatch.setattr(supabase_client, "borrar_pago_pendiente", borrar_pago)
+    assert asyncio.run(rc.descartar_pendiente(rc.DescartarPendiente(clave="pago|praia|praia37|2027-01-04|x"), x_admin_key="k")) == {"ok": True}
+    assert borrados == ["pago|praia|praia37|2027-01-04|x"]
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(rc.descartar_pendiente(rc.DescartarPendiente(clave="registro|x"), x_admin_key="k"))
+    assert e.value.status_code == 400
