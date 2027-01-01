@@ -273,8 +273,9 @@ def _abrir(solo_lectura: bool):
     try:
         try:
             imap.login(_usuario(), _clave())
-        except imaplib.IMAP4.error:
-            raise ErrorCorreo("Gmail rechazó el usuario o la contraseña de aplicación (revisá ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE).")
+        except imaplib.IMAP4.error as e:
+            detalle = re.sub(r"\s+", " ", str(e)).strip()[:160]  # respuesta de Gmail: no contiene la contraseña
+            raise ErrorCorreo(f"Gmail rechazó el usuario o la contraseña de aplicación (revisá ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE). Respuesta de Gmail: {detalle}")
         tipo, _ = imap.select(f'"{carpeta}"', readonly=solo_lectura)
         if tipo != "OK":
             raise ErrorCorreo(f"No encontré la carpeta o etiqueta «{carpeta}» en el correo (ZAFIRO_CORREO_CARPETA).")
