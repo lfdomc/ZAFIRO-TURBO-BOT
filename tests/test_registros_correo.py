@@ -29,10 +29,10 @@ Los documentos se borran solos del registro 30 días después de la salida; este
 TEXTO_SEPARADO = "\n".join(l.replace("\t", "\n") for l in TEXTO.split("\n"))
 
 
-def _correo(texto=TEXTO, html=None, fecha=datetime(2026, 12, 31, 4, 32, tzinfo=timezone.utc)):
+def _correo(texto=TEXTO, html=None, fecha=datetime(2026, 12, 31, 4, 32, tzinfo=timezone.utc), asunto="Registro recibido · Casa Oasis Apto #2 · jue 31 dic"):
     m = EmailMessage()
     m["From"] = "Zafiro PM <info@zafiropm.com>"
-    m["Subject"] = "Registro recibido · Casa Oasis Apto #2 · jue 31 dic"
+    m["Subject"] = asunto
     m["Date"] = format_datetime(fecha)
     m.set_content(texto)
     if html:
@@ -164,7 +164,7 @@ def test_consulta_gmail_busca_lo_que_no_tiene_etiqueta(monkeypatch):
     monkeypatch.delenv("ZAFIRO_CORREO_ETIQUETA", raising=False)
     q = rc._consulta_gmail()
     assert q.startswith('"') and q.endswith('"')
-    assert "-label:Zafiro-procesado" in q and 'subject:\\"Registro recibido\\"' in q and "from:info@zafiropm.com" in q
+    assert "-label:Zafiro-procesado" in q and 'subject:\\"Registro recibido\\"' in q and 'subject:\\"Registro corregido\\"' in q and " OR " in q and "from:info@zafiropm.com" in q
 
 
 def test_un_fallo_al_marcar_no_pierde_lo_guardado(monkeypatch):
@@ -260,3 +260,62 @@ def test_horas_programadas_y_proxima_lectura(monkeypatch):
     assert rc.proxima_lectura(datetime(2027, 1, 1, 2, 0, tzinfo=timezone.utc)).isoformat() == "2027-01-01T07:00:00-06:00"
     monkeypatch.setenv("ZAFIRO_CORREO_HORAS", "6, 12,xx,30")
     assert rc.horas_programadas() == [6, 12]
+
+
+ASUNTO_CORREGIDO = "Registro corregido · Casa Oasis Apto #2 · jue 31 dic"
+
+
+def _texto_corregido():
+    t = TEXTO.replace("llenó el registro", "corrigió el registro").replace("AAA111", "BBB222 Y CCC333")
+    assert "corrigió el registro" in t and "BBB222" in t
+    return t
+
+
+def test_registro_corregido_se_interpreta_y_se_marca_como_corregido():
+    r = rc.parsear_mensaje(_correo(_texto_corregido(), asunto=ASUNTO_CORREGIDO))
+    assert r["datos"]["corregido"] is True
+    assert r["datos"]["placa"] == "BBB222 Y CCC333"
+    assert r["datos"]["quien_lleno"] == "Alonso Ejemplo Uno"
+    assert r["clave"] == "villa-verde|oasis2|2026-12-31|2027-01-03"  # misma clave: la corrección reemplaza al original
+    assert rc.parsear_mensaje(_correo())["datos"]["corregido"] is False
+
+
+def test_si_original_y_correccion_llegan_juntos_gana_la_correccion(monkeypatch):
+    guardados = []
+
+    async def guardar(reg):
+        guardados.append(reg)
+        return True
+
+    async def borrar(limite):
+        return None
+
+    monkeypatch.setattr(supabase_client, "guardar_registro_huesped", guardar)
+    monkeypatch.setattr(supabase_client, "borrar_registros_huespedes_antes", borrar)
+    monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
+    monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "abcd efgh ijkl mnop")
+    rc._vistos.clear()
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids: len(uids))
+    corregido = _correo(_texto_corregido(), fecha=datetime(2026, 12, 31, 8, 0, tzinfo=timezone.utc), asunto=ASUNTO_CORREGIDO)
+    # Gmail puede devolverlos en cualquier orden: el correo más reciente debe guardarse al final.
+    monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("9", corregido), ("4", _correo())])
+    est = asyncio.run(rc.sincronizar())
+    assert est["ultimo_error"] is None and est["guardados"] == 2
+    assert guardados[-1]["datos"]["placa"] == "BBB222 Y CCC333" and guardados[-1]["datos"]["corregido"] is True
+
+
+def test_listado_muestra_solo_el_registro_mas_reciente_por_casa_y_entrada(monkeypatch):
+    filas = [
+        {"clave": "a|u|2027-01-05|2027-01-08", "property_id": "a", "unit_id": "u", "entrada": "2027-01-05", "recibido_en": "2026-12-20T10:00:00+00:00"},
+        {"clave": "a|u|2027-01-05|2027-01-07", "property_id": "a", "unit_id": "u", "entrada": "2027-01-05", "recibido_en": "2026-12-28T10:00:00+00:00"},
+        {"clave": "sin-casa||2027-01-05|2027-01-07", "property_id": "", "unit_id": "", "entrada": "2027-01-05", "recibido_en": "2026-12-21T10:00:00+00:00"},
+    ]
+
+    async def listar(desde, antes):
+        return filas
+
+    monkeypatch.setattr(supabase_client, "listar_registros_huespedes", listar)
+    monkeypatch.setattr(rc.ical_calendarios, "_verificar_lectura", lambda k: None)
+    out = asyncio.run(rc.listar_registros(desde="2027-01-01", dias=14, x_admin_key="x"))["registros"]
+    claves = sorted(f["clave"] for f in out)
+    assert claves == ["a|u|2027-01-05|2027-01-07", "sin-casa||2027-01-05|2027-01-07"]

@@ -1,6 +1,6 @@
 """Lector del correo con los registros de huéspedes (Zafiro PM -> correo de la administradora).
 
-Cuando un huésped llena el registro, Zafiro PM manda un correo «Registro recibido · <casa> · <día>» con:
+Cuando un huésped llena el registro, Zafiro PM manda un correo «Registro recibido · <casa> · <día>» (o «Registro corregido · …» si el huésped lo corrige, con el mismo formato) con:
 casa, fechas, personas, nombre y documento de cada huésped, correo, teléfono, placa, información adicional
 y contrato. Este módulo lee esos correos por IMAP (contraseña de aplicación de Gmail), extrae los datos con
 reglas fijas (sin enviarlos a ningún modelo de IA) y los guarda en Supabase para mostrarlos en el panel.
@@ -40,7 +40,7 @@ ZONA_CR = timezone(timedelta(hours=-6))
 DIAS_BUSQUEDA = 120  # tope hacia atrás de la búsqueda (acota la primera lectura, cuando todo está sin etiqueta)
 DIAS_CONSERVAR = 7  # los registros se borran este número de días después de la fecha de entrada
 HORAS_POR_DEFECTO = (7, 19)  # hora de Costa Rica: 7 am (empiezan los ingresos) y 7 pm; además se puede leer a mano desde el panel
-ASUNTO = "Registro recibido"
+ASUNTOS = ("Registro recibido", "Registro corregido")  # el segundo llega cuando el huésped corrige lo que había llenado
 MAX_MENSAJES = 200  # tope de correos nuevos por lectura
 MAX_BYTES_MENSAJE = 2_000_000
 
@@ -87,7 +87,8 @@ _ETQ = r"(?:Casa|Fechas|Personas|Hu[eé]sped\s*\d+|Correo|Tel[eé]fono|Placa|Inf
 _RE_SOLA = re.compile(rf"^({_ETQ})$", re.I)
 _RE_EN_LINEA = re.compile(rf"^({_ETQ})(?:\t+|\s*:\s+|\s{{2,}})(.+)$", re.I)
 _RE_PIE = re.compile(r"^(Los documentos se borran|Este correo)", re.I)
-_RE_QUIEN = re.compile(r"^(.+?)\s+llen[oó] el registro\s*$", re.I | re.M)
+_RE_QUIEN = re.compile(r"^(.+?)\s+(?:llen[oó]|corrigi[oó]) el registro\s*$", re.I | re.M)
+_RE_CORREGIDO = re.compile(r"registro\s+corregido|corrigi[oó]\s+el\s+registro", re.I)
 
 
 def _normalizar_etiqueta(etiqueta: str) -> str:
@@ -241,6 +242,7 @@ def parsear_mensaje(raw: bytes) -> dict | None:
         )
     ]
     quien = _RE_QUIEN.search(texto)
+    corregido = bool(_RE_CORREGIDO.search(str(msg["Subject"] or "")) or _RE_CORREGIDO.search(texto[:600]))
     slug = property_id or re.sub(r"[^a-z0-9]+", "-", _sin_tildes(casa)).strip("-") or "sin-casa"
     return {
         "clave": "|".join([slug, unit_id, entrada, salida]),
@@ -254,6 +256,7 @@ def parsear_mensaje(raw: bytes) -> dict | None:
             "placa": pares.get("placa", "")[:40],
             "info_adicional": pares.get("informacion adicional", "")[:1000],
             "contrato": pares.get("contrato", "")[:160],
+            "corregido": corregido,
             "quien_lleno": (quien.group(1).strip() if quien else (huespedes[0]["nombre"] if huespedes else ""))[:120],
         },
     }
@@ -298,7 +301,8 @@ def _abrir(solo_lectura: bool):
 
 def _consulta_gmail() -> str:
     remitente = os.getenv("ZAFIRO_CORREO_REMITENTE", "info@zafiropm.com")
-    q = f'from:{remitente} subject:"{ASUNTO}" -label:{_etiqueta()} newer_than:{DIAS_BUSQUEDA}d'
+    asuntos = " OR ".join(f'subject:"{a}"' for a in ASUNTOS)
+    q = f'from:{remitente} ({asuntos}) -label:{_etiqueta()} newer_than:{DIAS_BUSQUEDA}d'
     return '"' + q.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
@@ -477,7 +481,17 @@ async def listar_registros(
     filas = await supabase_client.listar_registros_huespedes(inicio.isoformat(), (inicio + timedelta(days=dias)).isoformat())
     if filas is None:
         raise HTTPException(status_code=502, detail="No se pudieron leer los registros (¿falta crear la tabla registros_huespedes en Supabase?).")
-    return {"registros": filas}
+    # Si una corrección cambió la fecha de salida quedan dos filas con la misma entrada: se muestra solo la más reciente.
+    ultimos: dict[tuple, dict] = {}
+    otros = []
+    for f in filas:
+        if not f.get("property_id"):
+            otros.append(f)
+            continue
+        k = (f.get("property_id"), f.get("unit_id"), f.get("entrada"))
+        if k not in ultimos or str(f.get("recibido_en") or "") > str(ultimos[k].get("recibido_en") or ""):
+            ultimos[k] = f
+    return {"registros": otros + list(ultimos.values())}
 
 
 @router.get("/admin/registros/estado")
