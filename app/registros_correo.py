@@ -39,7 +39,7 @@ router = APIRouter()
 ZONA_CR = timezone(timedelta(hours=-6))
 DIAS_BUSQUEDA = 120  # tope hacia atrás de la búsqueda (acota la primera lectura, cuando todo está sin etiqueta)
 DIAS_CONSERVAR = 7  # los registros se borran este número de días después de la fecha de entrada
-INTERVALO_MINUTOS = 10
+INTERVALO_MINUTOS = 720  # cada 12 horas; además se puede leer a mano desde el panel
 ASUNTO = "Registro recibido"
 MAX_MENSAJES = 200  # tope de correos nuevos por lectura
 MAX_BYTES_MENSAJE = 2_000_000
