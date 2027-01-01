@@ -610,6 +610,7 @@ async def sincronizar() -> dict:
         # Avisos de pago: si no se pueden guardar (p. ej. falta la tabla) no se bloquea lo demás y esos correos quedan sin marcar.
         limite_pagos = (datetime.now(ZONA_CR).date() - timedelta(days=DIAS_CONSERVAR_PAGOS)).isoformat()
         pagos_guardados, avisos_problema = 0, []
+        no_guardados: set[str] = set()  # correos que no se pudieron guardar: se vuelven a leer en la próxima lectura
         pagos.sort(key=lambda t: t[1][0]["recibido_en"])  # si llega otro aviso del mismo pago, gana el más reciente
         for uid, items in pagos:
             ok = True
@@ -624,12 +625,14 @@ async def sincronizar() -> dict:
             if ok:
                 a_marcar.append(uid)
             else:
+                no_guardados.add(uid)
                 avisos_problema.append("No pude guardar los pagos pendientes (¿falta crear la tabla pagos_pendientes en Supabase?).")
         # Avisos del correo (sin identificar, «falta la entrada»): se guardan para el panel y se etiquetan aparte.
         avisos_guardados, sin_identificar_uids, falta_entrada_uids = 0, [], []
         for uid, av in avisos:
             reciente = datetime.fromisoformat(av["recibido_en"]) >= limite_avisos
             if reciente and not await supabase_client.guardar_aviso_correo(av):
+                no_guardados.add(uid)
                 avisos_problema.append("No pude guardar los avisos del correo (¿falta crear la tabla avisos_correo en Supabase?).")
                 continue
             avisos_guardados += 1 if reciente else 0
@@ -646,7 +649,7 @@ async def sincronizar() -> dict:
             aviso = f"Guardé lo leído pero no pude marcar los correos como procesados ({type(e).__name__})."
         if aviso:
             logger.warning(f"Lector de correo de registros: {aviso}")
-        _vistos.update(uid for uid, _ in mensajes)
+        _vistos.update(uid for uid, _ in mensajes if uid not in no_guardados)
         await supabase_client.borrar_registros_huespedes_antes(limite)
         await supabase_client.borrar_pagos_pendientes_antes(limite_pagos)
         await supabase_client.borrar_avisos_correo_antes((datetime.now(timezone.utc) - timedelta(days=DIAS_AVISOS)).isoformat())

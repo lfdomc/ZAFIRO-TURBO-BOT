@@ -447,6 +447,7 @@ def test_si_no_se_puede_guardar_el_aviso_no_se_etiqueta_y_se_avisa(monkeypatch):
     monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [("5", _correo("texto", fecha=datetime.now(timezone.utc), asunto="Algo que nunca vi"))])
     est = asyncio.run(rc.sincronizar())
     assert SIN_ID == [] and "avisos_correo" in (est["aviso"] or "")
+    assert "5" not in rc._vistos  # se vuelve a leer en la próxima lectura, aunque el servidor siga encendido
 
 
 def test_descartar_pendiente_valida_la_clave(monkeypatch):
@@ -464,3 +465,27 @@ def test_descartar_pendiente_valida_la_clave(monkeypatch):
     with pytest.raises(HTTPException) as e:
         asyncio.run(rc.descartar_pendiente(rc.DescartarPendiente(clave="registro|x"), x_admin_key="k"))
     assert e.value.status_code == 400
+
+
+def test_si_no_se_puede_guardar_el_pago_no_se_pierde_y_se_reintenta(monkeypatch):
+    async def nada(*a, **k):
+        return None
+
+    intentos = []
+
+    async def guardar_pago(p):
+        intentos.append(p)
+        return len(intentos) > 1  # la primera lectura falla (falta la tabla); la segunda ya puede guardar
+
+    monkeypatch.setattr(supabase_client, "guardar_pago_pendiente", guardar_pago)
+    monkeypatch.setattr(supabase_client, "borrar_registros_huespedes_antes", nada)
+    monkeypatch.setenv("ZAFIRO_CORREO_USUARIO", "ella@example.com")
+    monkeypatch.setenv("ZAFIRO_CORREO_CLAVE", "x")
+    rc._vistos.clear()
+    marcados = []
+    monkeypatch.setattr(rc, "_marcar_procesados", lambda uids, leido=True: (marcados.extend(uids), len(uids))[1])
+    monkeypatch.setattr(rc, "_leer_imap", lambda vistos: [(u, c) for u, c in [("2", _correo_pago())] if u not in vistos])
+    est = asyncio.run(rc.sincronizar())
+    assert "pagos_pendientes" in (est["aviso"] or "") and marcados == [] and "2" not in rc._vistos
+    est = asyncio.run(rc.sincronizar())
+    assert est["pagos_guardados"] == 1 and marcados == ["2"] and "2" in rc._vistos
