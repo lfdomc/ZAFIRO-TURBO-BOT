@@ -6,7 +6,7 @@ y contrato. Este módulo lee esos correos por IMAP (contraseña de aplicación d
 reglas fijas (sin enviarlos a ningún modelo de IA) y los guarda en Supabase para mostrarlos en el panel.
 
 Variables de Railway: ZAFIRO_CORREO_USUARIO y ZAFIRO_CORREO_CLAVE (contraseña de aplicación).
-Opcionales: ZAFIRO_CORREO_CARPETA (INBOX por defecto; en Gmail una etiqueta es una carpeta, p. ej. "Zafiro datos"),
+Opcionales: ZAFIRO_CORREO_HORAS (horas de Costa Rica, "7,19" por defecto), ZAFIRO_CORREO_CARPETA (INBOX por defecto; en Gmail una etiqueta es una carpeta, p. ej. "Zafiro datos"),
 ZAFIRO_CORREO_REMITENTE (info@zafiropm.com), ZAFIRO_CORREO_ETIQUETA (Zafiro-procesado).
 
 Los correos llegan cuando el huésped reserva y llena el formulario, semanas antes de la entrada, así que no se busca
@@ -39,7 +39,7 @@ router = APIRouter()
 ZONA_CR = timezone(timedelta(hours=-6))
 DIAS_BUSQUEDA = 120  # tope hacia atrás de la búsqueda (acota la primera lectura, cuando todo está sin etiqueta)
 DIAS_CONSERVAR = 7  # los registros se borran este número de días después de la fecha de entrada
-INTERVALO_MINUTOS = 720  # cada 12 horas; además se puede leer a mano desde el panel
+HORAS_POR_DEFECTO = (7, 19)  # hora de Costa Rica: 7 am (empiezan los ingresos) y 7 pm; además se puede leer a mano desde el panel
 ASUNTO = "Registro recibido"
 MAX_MENSAJES = 200  # tope de correos nuevos por lectura
 MAX_BYTES_MENSAJE = 2_000_000
@@ -413,14 +413,40 @@ async def sincronizar() -> dict:
     return dict(_estado)
 
 
+def horas_programadas() -> list[int]:
+    """Horas del día (hora de Costa Rica) en que se lee el correo. ZAFIRO_CORREO_HORAS="7,19" por defecto."""
+    horas = set()
+    for trozo in os.getenv("ZAFIRO_CORREO_HORAS", "").split(","):
+        trozo = trozo.strip()
+        if trozo.isdigit() and 0 <= int(trozo) <= 23:
+            horas.add(int(trozo))
+    return sorted(horas) or list(HORAS_POR_DEFECTO)
+
+
+def proxima_lectura(ahora: datetime | None = None) -> datetime:
+    """Próxima hora programada (estrictamente posterior a `ahora`), en hora de Costa Rica."""
+    ahora = (ahora or datetime.now(timezone.utc)).astimezone(ZONA_CR)
+    for dia in (0, 1):
+        for h in horas_programadas():
+            candidata = (ahora + timedelta(days=dia)).replace(hour=h, minute=0, second=0, microsecond=0)
+            if candidata > ahora:
+                return candidata
+    raise RuntimeError("sin horas programadas")  # inalcanzable: horas_programadas nunca está vacía
+
+
 async def _bucle():
     await asyncio.sleep(120)  # deja que el arranque y las otras lecturas terminen primero
+    try:  # al desplegar o reiniciar se lee una vez, para no esperar a la próxima hora
+        await sincronizar()
+    except Exception as e:
+        logger.error(f"Fallo en la lectura inicial del correo: {type(e).__name__}")
     while True:
+        espera = (proxima_lectura() - datetime.now(timezone.utc)).total_seconds()
+        await asyncio.sleep(max(1.0, espera))
         try:
             await sincronizar()
         except Exception as e:
             logger.error(f"Fallo en el ciclo del lector de correo: {type(e).__name__}")
-        await asyncio.sleep(INTERVALO_MINUTOS * 60)
 
 
 def iniciar_bucle() -> None:
@@ -457,7 +483,7 @@ async def listar_registros(
 @router.get("/admin/registros/estado")
 async def estado(x_admin_key: str | None = Header(default=None)):
     ical_calendarios._verificar(x_admin_key)
-    return {**_estado, "configurado": configurado(), "intervalo_minutos": INTERVALO_MINUTOS}
+    return {**_estado, "configurado": configurado(), "horarios": horas_programadas(), "proxima_lectura": proxima_lectura().isoformat()}
 
 
 @router.post("/admin/registros/leer")

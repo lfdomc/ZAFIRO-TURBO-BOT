@@ -249,3 +249,14 @@ def test_se_conserva_un_registro_futuro_y_uno_de_hace_pocos_dias(monkeypatch):
     asyncio.run(rc.sincronizar())
     assert sorted(x for x in guardados if isinstance(x, str)) == sorted([futuro.isoformat(), reciente.isoformat()])
     assert ("limite", (hoy - timedelta(days=7)).isoformat()) in guardados
+
+
+def test_horas_programadas_y_proxima_lectura(monkeypatch):
+    monkeypatch.delenv("ZAFIRO_CORREO_HORAS", raising=False)
+    assert rc.horas_programadas() == [7, 19]
+    # 06:30 en Costa Rica (12:30 UTC) -> hoy 7:00; 08:00 -> hoy 19:00; 20:00 -> mañana 7:00
+    assert rc.proxima_lectura(datetime(2026, 12, 31, 12, 30, tzinfo=timezone.utc)).isoformat() == "2026-12-31T07:00:00-06:00"
+    assert rc.proxima_lectura(datetime(2026, 12, 31, 14, 0, tzinfo=timezone.utc)).isoformat() == "2026-12-31T19:00:00-06:00"
+    assert rc.proxima_lectura(datetime(2027, 1, 1, 2, 0, tzinfo=timezone.utc)).isoformat() == "2027-01-01T07:00:00-06:00"
+    monkeypatch.setenv("ZAFIRO_CORREO_HORAS", "6, 12,xx,30")
+    assert rc.horas_programadas() == [6, 12]
