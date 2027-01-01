@@ -426,7 +426,7 @@ def test_sincronizar_procesa_lo_conocido_y_avisa_de_lo_desconocido(monkeypatch):
     assert llamadas[0] == (["1", "2"], True)  # registro y pago: etiqueta de procesado y leídos
     assert len(PAGOS) == 1 and PAGOS[0]["entrada"] == "2027-01-04"
     tipos = sorted(a["tipo"] for a in AVISOS)
-    assert tipos == ["falta_entrada", "sin_identificar"]  # el correo viejo se etiqueta en silencio, sin aviso
+    assert tipos == ["sin_identificar"]  # «falta la entrada» y el correo viejo se etiquetan en silencio, sin aviso
     assert sorted(SIN_ID) == ["5", "6"]  # los desconocidos quedan con la etiqueta aparte
     assert (["3", "4"], False) in llamadas  # la reserva nueva y «falta la entrada» se etiquetan sin marcarlos como leídos
 
@@ -489,3 +489,20 @@ def test_si_no_se_puede_guardar_el_pago_no_se_pierde_y_se_reintenta(monkeypatch)
     assert "pagos_pendientes" in (est["aviso"] or "") and marcados == [] and "2" not in rc._vistos
     est = asyncio.run(rc.sincronizar())
     assert est["pagos_guardados"] == 1 and marcados == ["2"] and "2" in rc._vistos
+
+
+def test_listado_de_pendientes_oculta_los_avisos_de_falta_la_entrada(monkeypatch):
+    async def pagos(desde):
+        return []
+
+    async def avisos(desde):
+        return [
+            {"clave": "aviso|a", "tipo": "falta_entrada", "asunto": "Falta la entrada de una llegada de hoy o mañana", "recibido_en": "2026-12-29T15:00:00+00:00"},
+            {"clave": "aviso|b", "tipo": "sin_identificar", "asunto": "Algo que nunca vi", "recibido_en": "2026-12-30T15:00:00+00:00"},
+        ]
+
+    monkeypatch.setattr(rc.ical_calendarios, "_verificar_lectura", lambda k: None)
+    monkeypatch.setattr(supabase_client, "listar_pagos_pendientes", pagos)
+    monkeypatch.setattr(supabase_client, "listar_avisos_correo", avisos)
+    r = asyncio.run(rc.listar_pendientes("x"))
+    assert [a["clave"] for a in r["avisos"]] == ["aviso|b"] and r["avisos_disponibles"] is True

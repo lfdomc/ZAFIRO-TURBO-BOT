@@ -437,7 +437,7 @@ def clasificar_asunto(asunto: str) -> str:
     if a.startswith(("reserva nueva", "tenemos una nueva reserva")):
         return "reserva_nueva"  # ya llega por el calendario y el portal; solo se etiqueta
     if a.startswith("falta la entrada"):
-        return "falta_entrada"
+        return "falta_entrada"  # códigos QR del condominio: no interesan en el panel, solo se etiquetan
     return "sin_identificar"
 
 
@@ -586,8 +586,8 @@ async def sincronizar() -> dict:
                     if items:
                         pagos.append((uid, items))
                         continue
-                elif tipo == "reserva_nueva":
-                    silenciosos.append(uid)
+                elif tipo in ("reserva_nueva", "falta_entrada"):
+                    silenciosos.append(uid)  # reserva nueva (ya llega por calendario y portal) y «falta la entrada» (códigos QR que no se cargan en la app): solo se etiquetan
                     continue
                 if tipo in ("registro", "pago"):
                     ilegibles += 1
@@ -627,8 +627,8 @@ async def sincronizar() -> dict:
             else:
                 no_guardados.add(uid)
                 avisos_problema.append("No pude guardar los pagos pendientes (¿falta crear la tabla pagos_pendientes en Supabase?).")
-        # Avisos del correo (sin identificar, «falta la entrada»): se guardan para el panel y se etiquetan aparte.
-        avisos_guardados, sin_identificar_uids, falta_entrada_uids = 0, [], []
+        # Avisos del correo sin identificar: se guardan para el panel y se etiquetan aparte.
+        avisos_guardados, sin_identificar_uids = 0, []
         for uid, av in avisos:
             reciente = datetime.fromisoformat(av["recibido_en"]) >= limite_avisos
             if reciente and not await supabase_client.guardar_aviso_correo(av):
@@ -636,13 +636,13 @@ async def sincronizar() -> dict:
                 avisos_problema.append("No pude guardar los avisos del correo (¿falta crear la tabla avisos_correo en Supabase?).")
                 continue
             avisos_guardados += 1 if reciente else 0
-            (falta_entrada_uids if av["tipo"] == "falta_entrada" else sin_identificar_uids).append(uid)
+            sin_identificar_uids.append(uid)
         aviso = avisos_problema[0] if avisos_problema else None
         try:
             marcados = await asyncio.to_thread(_marcar_procesados, a_marcar)
-            marcados_otros = await asyncio.to_thread(_marcar_procesados, silenciosos + falta_entrada_uids, False)
+            marcados_otros = await asyncio.to_thread(_marcar_procesados, silenciosos, False)
             marcados_otros += await asyncio.to_thread(_marcar_sin_identificar, sin_identificar_uids)
-            total_otros = len(silenciosos) + len(falta_entrada_uids) + len(sin_identificar_uids)
+            total_otros = len(silenciosos) + len(sin_identificar_uids)
             if marcados < len(a_marcar) or marcados_otros < total_otros:
                 aviso = f"Guardé lo leído pero solo pude marcar {marcados + marcados_otros} de {len(a_marcar) + total_otros} correos."
         except (ErrorCorreo, imaplib.IMAP4.error, OSError) as e:
@@ -770,14 +770,16 @@ async def leer_ahora(x_admin_key: str | None = Header(default=None)):
 
 @router.get("/admin/pendientes")
 async def listar_pendientes(x_admin_key: str | None = Header(default=None)):
-    """Pagos pendientes y avisos del correo (sin identificar, «falta la entrada»)."""
+    """Pagos pendientes y avisos del correo sin identificar (los de «falta la entrada» ya no se muestran)."""
     ical_calendarios._verificar_lectura(x_admin_key)
     hoy = datetime.now(ZONA_CR).date()
     pagos = await supabase_client.listar_pagos_pendientes((hoy - timedelta(days=DIAS_CONSERVAR_PAGOS)).isoformat())
     if pagos is None:
         raise HTTPException(status_code=502, detail="No se pudieron leer los pagos pendientes (¿falta crear la tabla pagos_pendientes en Supabase?).")
     avisos = await supabase_client.listar_avisos_correo((datetime.now(timezone.utc) - timedelta(days=DIAS_AVISOS)).isoformat())
-    return {"pagos": pagos, "avisos": avisos or [], "avisos_disponibles": avisos is not None}
+    avisos_leidos = avisos is not None
+    avisos = [a for a in (avisos or []) if a.get("tipo") != "falta_entrada"]  # los guardados antes de este cambio también se ocultan
+    return {"pagos": pagos, "avisos": avisos, "avisos_disponibles": avisos_leidos}
 
 
 class DescartarPendiente(BaseModel):
