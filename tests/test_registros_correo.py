@@ -506,3 +506,96 @@ def test_listado_de_pendientes_oculta_los_avisos_de_falta_la_entrada(monkeypatch
     monkeypatch.setattr(supabase_client, "listar_avisos_correo", avisos)
     r = asyncio.run(rc.listar_pendientes("x"))
     assert [a["clave"] for a in r["avisos"]] == ["aviso|b"] and r["avisos_disponibles"] is True
+
+
+# ---- Formato con secciones (HUÉSPEDES / CONTACTO / CONTRATO), sin etiquetas «Casa», «Fechas»... ----
+HTML_SECCIONES = """<html><body><div class="wrap">
+<h1>Lucía Ejemplo llenó el registro</h1>
+<div class="sub"><span>Casa Levita</span> · <span>sáb 2 ene</span> <span>→</span> <span>mar 5 ene</span> · <span>2 adultos</span></div>
+<div class="sec">Huéspedes</div>
+<table>
+<tr><td>1</td><td><div class="n">Lucía Ejemplo</div><div class="d">Pasaporte X1234567 · Estados Unidos</div></td></tr>
+<tr><td>2</td><td><div class="n">Pedro Ejemplo</div><div class="d">Pasaporte 10000000001 · Brasil</div></td></tr>
+</table>
+<div class="sec">Contacto</div>
+<table>
+<tr><td><div class="l">Correo</div><div class="v"><a href="mailto:ejemplo@example.com">ejemplo@example.com</a></div></td></tr>
+<tr><td><div class="l">Teléfono</div><div class="v">+15550000000</div></td></tr>
+<tr><td><div class="l">Información adicional</div><div class="v">Arriving 3 pm</div></td></tr>
+</table>
+<div class="sec">Contrato</div>
+<div>✓ Aceptado por <b>Lucía Ejemplo</b></div>
+<p>Los documentos se borran solos del registro 30 días después de la salida; este correo no se borra.</p>
+</div></body></html>"""
+
+
+def _correo_html(html, asunto="Registro recibido · Casa Levita · sáb 2 ene"):
+    m = EmailMessage()
+    m["From"] = "Zafiro PM <info@zafiropm.com>"
+    m["Subject"] = asunto
+    m["Date"] = format_datetime(datetime(2027, 1, 2, 12, 9, tzinfo=timezone.utc))
+    m.set_content(html, subtype="html")
+    return m.as_bytes()
+
+
+def _verificar_registro_secciones(r):
+    assert r is not None
+    assert r["casa"] == "Casa Levita" and r["entrada"] == "2027-01-02" and r["salida"] == "2027-01-05"
+    d = r["datos"]
+    assert d["personas"] == "2 adultos" and d["correo"] == "ejemplo@example.com" and d["telefono"] == "+15550000000"
+    assert d["info_adicional"] == "Arriving 3 pm" and d["placa"] == "" and d["corregido"] is False
+    assert d["quien_lleno"] == "Lucía Ejemplo" and d["contrato"].startswith("Aceptado por Lucía Ejemplo")
+    assert d["huespedes"] == [
+        {"nombre": "Lucía Ejemplo", "tipo_documento": "Pasaporte", "documento": "X1234567", "pais": "Estados Unidos"},
+        {"nombre": "Pedro Ejemplo", "tipo_documento": "Pasaporte", "documento": "10000000001", "pais": "Brasil"},
+    ]
+
+
+def test_parsear_mensaje_formato_con_secciones_html():
+    _verificar_registro_secciones(rc.parsear_mensaje(_correo_html(HTML_SECCIONES)))
+
+
+def test_parsear_mensaje_formato_con_secciones_un_texto_por_nodo():
+    # cada dato en su propio elemento en línea: el encabezado se parte en varias líneas
+    html = HTML_SECCIONES.replace("<span>Casa Levita</span> · ", "<span>Casa</span> <span>Levita</span> · ")
+    _verificar_registro_secciones(rc.parsear_mensaje(_correo_html(html)))
+
+
+def test_parsear_mensaje_formato_con_secciones_texto_plano_y_sin_fila_vacia():
+    texto = """Lucía Ejemplo llenó el registro
+Casa Levita · sáb 2 ene → mar 5 ene · 2 adultos
+HUÉSPEDES
+1
+Lucía Ejemplo
+Pasaporte X1234567 · Estados Unidos
+2
+Pedro Ejemplo
+Pasaporte 10000000001 · Brasil
+CONTACTO
+Correo
+ejemplo@example.com
+Teléfono
++15550000000
+Información adicional
+Arriving 3 pm
+CONTRATO
+✓ Aceptado por
+Lucía Ejemplo
+"""
+    _verificar_registro_secciones(rc.parsear_mensaje(_correo(texto=texto, fecha=datetime(2027, 1, 2, 12, 9, tzinfo=timezone.utc), asunto="Registro recibido · Casa Levita · sáb 2 ene")))
+
+
+def test_casa_con_punto_medio_en_el_nombre_y_registro_corregido_en_secciones():
+    html = HTML_SECCIONES.replace("Lucía Ejemplo llenó el registro", "Lucía Ejemplo corrigió el registro").replace("Casa Levita", "Praia 37 · 2BR")
+    r = rc.parsear_mensaje(_correo_html(html, asunto="Registro corregido · Praia 37 · 2BR · sáb 2 ene"))
+    assert r["casa"] == "Praia 37 · 2BR" and r["property_id"] == "praia" and r["datos"]["corregido"] is True
+
+
+def test_parsear_huesped_con_pais_despues_del_punto_medio():
+    h = rc.parsear_huesped("Lucía Ejemplo · Pasaporte X1234567 · Estados Unidos")
+    assert h == {"nombre": "Lucía Ejemplo", "tipo_documento": "Pasaporte", "documento": "X1234567", "pais": "Estados Unidos"}
+
+
+def test_diagnostico_no_incluye_contenido():
+    d = rc.diagnostico_formato(_correo_html("<p>Hola Lucía Ejemplo, correo ejemplo@example.com</p>"))
+    assert "Lucía" not in d and "example" not in d and "flecha=False" in d and "partes=html" in d

@@ -174,18 +174,19 @@ def resolver_fechas(texto: str, referencia: date) -> tuple[str, str] | None:
     return None
 
 
-_RE_DOC = re.compile(r"^(?P<tipo>[^\W\d_][^\d]*?)\s+(?P<num>[A-Za-z0-9\-]{4,})\s*(?:\((?P<pais>[^)]*)\))?\s*$")
+_RE_DOC = re.compile(r"^(?P<tipo>[^\W\d_][^\d]*?)\s+(?P<num>[A-Za-z0-9\-]{4,})\s*(?:\((?P<pais>[^)]*)\)|·\s*(?P<pais2>[^·]+?))?\s*$")
 
 
 def parsear_huesped(texto: str) -> dict:
-    """«Nombre Apellido · Cédula 100000000 (Costa Rica)» -> {nombre, tipo_documento, documento, pais}."""
+    """«Nombre Apellido · Cédula 100000000 (Costa Rica)» o «Nombre · Pasaporte X1234567 · Estados Unidos»
+    -> {nombre, tipo_documento, documento, pais}."""
     partes = [p.strip() for p in texto.split(" · ")]
     huesped = {"nombre": partes[0], "tipo_documento": "", "documento": "", "pais": ""}
     doc = " · ".join(partes[1:]).strip()
     if doc:
         m = _RE_DOC.match(doc)
         if m:
-            huesped.update(tipo_documento=m.group("tipo").strip(), documento=m.group("num"), pais=(m.group("pais") or "").strip())
+            huesped.update(tipo_documento=m.group("tipo").strip(), documento=m.group("num"), pais=(m.group("pais") or m.group("pais2") or "").strip())
         else:
             huesped["documento"] = doc
     return huesped
@@ -199,9 +200,10 @@ def _equivalencia(casa: str) -> tuple[str, str] | None:
     return None
 
 
-def _texto_de(msg) -> str:
-    """Texto del correo: la parte text/plain si trae las etiquetas; si no, el HTML convertido a texto."""
-    plano = html = ""
+def _candidatos_de_texto(msg) -> list[str]:
+    """Versiones del texto del correo, de la más a la menos fiable: text/plain, el HTML con un texto por línea
+    y el HTML con una línea por bloque (los textos en negrita dentro de una frase no parten la línea)."""
+    plano = html_nodos = html_bloques = ""
     for parte in msg.walk():
         tipo = parte.get_content_type()
         if tipo not in ("text/plain", "text/html"):
@@ -212,20 +214,125 @@ def _texto_de(msg) -> str:
             continue
         if tipo == "text/plain" and not plano:
             plano = contenido
-        elif tipo == "text/html" and not html:
-            html = BeautifulSoup(contenido, "html.parser").get_text("\n")
-    for candidato in (plano, html):
-        pares = extraer_pares(candidato) if candidato else {}
-        if "casa" in pares and "fechas" in pares:
-            return candidato
-    return plano or html
+        elif tipo == "text/html" and not html_nodos:
+            html_nodos = BeautifulSoup(contenido, "html.parser").get_text("\n")
+            sopa = BeautifulSoup(contenido, "html.parser")
+            for etiqueta in sopa.find_all(["p", "div", "tr", "td", "th", "h1", "h2", "h3", "h4", "li", "table", "br"]):
+                etiqueta.insert_before("\n")
+                etiqueta.insert_after("\n")
+            html_bloques = sopa.get_text("")
+    return [t for t in (plano, html_nodos, html_bloques) if t]
+
+
+# Formato con secciones (HUÉSPEDES / CONTACTO / CONTRATO) en vez de etiquetas «Casa», «Fechas», «Personas»...:
+#   <Nombre> llenó el registro
+#   Casa Levita · sáb 2 ene → mar 5 ene · 2 adultos
+#   HUÉSPEDES  ->  1 / Nombre / Pasaporte 123456789 · Estados Unidos  (uno por huésped)
+#   CONTACTO   ->  Correo / Teléfono / Placa / Información adicional
+#   CONTRATO   ->  ✓ Aceptado por <Nombre>
+_RE_DESDE_AL_FINAL = re.compile(r"(?P<desde>(?:[^\W\d_]{3,10}\.?,?\s+)?\d{1,2}\s+(?:de\s+)?[^\W\d_]{3,10}\.?)\s*$")
+_RE_NUM_SOLO = re.compile(r"^\d{1,2}[.)]?$")
+_RE_NUM_Y_NOMBRE = re.compile(r"^\d{1,2}[.)]\s+(\D.*)$")
+
+
+def _es_titulo(linea: str, nombre: str) -> bool:
+    return _sin_tildes(linea).strip(" :") == nombre
+
+
+def _pares_formato_secciones(texto: str) -> dict[str, str]:
+    """Mismos pares que `extraer_pares` (casa, fechas, personas, huesped N, correo...) para el formato con secciones.
+    Devuelve {} si el texto no tiene esa forma."""
+    lineas = [ln.strip() for ln in texto.replace("\r", "").split("\n") if ln.strip()]
+    pos = {n: next((i for i, ln in enumerate(lineas) if _es_titulo(ln, n)), None) for n in ("huespedes", "contacto", "contrato")}
+    if pos["huespedes"] is None:
+        return {}
+    quien = next((i for i, ln in enumerate(lineas[: pos["huespedes"]]) if _RE_QUIEN.match(ln)), -1)
+    encabezado = " ".join(lineas[quien + 1: pos["huespedes"]])
+    m = re.search(r"→|->", encabezado)
+    if not m:
+        return {}
+    izq, der = encabezado[: m.start()].strip(), encabezado[m.end():].strip()
+    if " · " in izq:
+        casa, _, desde = izq.rpartition(" · ")
+    else:
+        md = _RE_DESDE_AL_FINAL.search(izq)
+        casa, desde = (izq[: md.start()], md.group("desde")) if md else ("", "")
+    hasta, _, personas = der.partition(" · ")
+    casa, desde, hasta = casa.strip(" ·"), desde.strip(), hasta.strip()
+    if not casa or not desde or not hasta:
+        return {}
+    pares = {"casa": casa, "fechas": f"{desde} → {hasta}", "personas": personas.strip()}
+
+    def seccion(nombre: str) -> list[str]:
+        i = pos[nombre]
+        if i is None:
+            return []
+        siguientes = [p for p in pos.values() if p is not None and p > i]
+        return lineas[i + 1: min(siguientes) if siguientes else len(lineas)]
+
+    huespedes, actual = [], None
+    for ln in seccion("huespedes"):
+        if _RE_NUM_SOLO.match(ln):
+            actual = []
+            huespedes.append(actual)
+        elif _RE_NUM_Y_NOMBRE.match(ln):
+            actual = [_RE_NUM_Y_NOMBRE.match(ln).group(1)]
+            huespedes.append(actual)
+        elif actual is not None:
+            actual.append(ln)
+    for n, partes in enumerate((h for h in huespedes if h), start=1):
+        pares[f"huesped {n}"] = " · ".join(partes)
+
+    contacto = extraer_pares("\n".join(seccion("contacto")))
+    for clave in ("correo", "telefono", "placa", "informacion adicional"):
+        if contacto.get(clave):
+            pares[clave] = contacto[clave]
+    contrato = []
+    for ln in seccion("contrato"):
+        if _RE_PIE.match(ln):
+            break
+        contrato.append(ln)
+    pares["contrato"] = " ".join(contrato).replace("✓", "").strip()
+    return pares
+
+
+def _pares_del_texto(texto: str) -> dict[str, str]:
+    """Pares del correo: primero el formato con etiquetas y, si no calza, el formato con secciones."""
+    pares = extraer_pares(texto)
+    if pares.get("casa") and pares.get("fechas"):
+        return pares
+    return _pares_formato_secciones(texto)
+
+
+def _texto_y_pares(msg) -> tuple[str, dict[str, str]]:
+    candidatos = _candidatos_de_texto(msg)
+    for candidato in candidatos:
+        pares = _pares_del_texto(candidato)
+        if pares.get("casa") and pares.get("fechas"):
+            return candidato, pares
+    return (candidatos[0] if candidatos else ""), {}
+
+
+def diagnostico_formato(raw: bytes) -> str:
+    """Resumen sin contenido (solo cantidades y sí/no) de por qué un correo no se pudo leer; va al log."""
+    try:
+        msg = email.message_from_bytes(raw, policy=policy.default)
+        partes = ",".join(sorted({p.get_content_type().split("/")[-1] for p in msg.walk() if p.get_content_type() in ("text/plain", "text/html")})) or "ninguna"
+        cand = _candidatos_de_texto(msg)
+        texto = cand[-1] if cand else ""
+        return (
+            f"partes={partes}, lineas={len([ln for ln in texto.split(chr(10)) if ln.strip()])}, flecha={'→' in texto or '->' in texto}, "
+            f"titulo_huespedes={any(_es_titulo(ln.strip(), 'huespedes') for ln in texto.split(chr(10)))}, "
+            f"etiqueta_casa={bool(extraer_pares(texto).get('casa'))}"
+        )
+    except Exception as e:  # el diagnóstico nunca debe romper la lectura
+        return f"sin diagnóstico ({type(e).__name__})"
 
 
 def parsear_mensaje(raw: bytes) -> dict | None:
     """Convierte un correo crudo en un registro, o None si no tiene el formato esperado."""
     msg = email.message_from_bytes(raw, policy=policy.default)
-    texto = _texto_de(msg)
-    pares = extraer_pares(texto)
+    texto, pares = _texto_y_pares(msg)
     if not pares.get("casa") or not pares.get("fechas"):
         return None
     try:
@@ -591,6 +698,7 @@ async def sincronizar() -> dict:
                     continue
                 if tipo in ("registro", "pago"):
                     ilegibles += 1
+                    logger.warning(f"Correo de {tipo} sin formato reconocido ({diagnostico_formato(raw)})")
                     tipo = "sin_identificar"  # conocido por el asunto pero no se pudo leer: también se avisa
                 avisos.append((uid, armar_aviso(raw, tipo)))
             except Exception as e:  # nunca se registra el contenido del correo
