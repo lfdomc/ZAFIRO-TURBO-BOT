@@ -639,6 +639,26 @@ PATRONES_INCERTIDUMBRE = (
 )
 
 
+def _lineas_de_confianza(nombre_propiedad: str | None, ambiguas: list[str] | None, tiene_datos: bool, incierta: bool) -> tuple[str, str, str]:
+    """Las dos señales que se muestran bajo cada respuesta, separadas:
+      1) ¿Se reconoció la propiedad? 🔵 sí / ⚪ no (si el mensaje calzaba con varias, se nombran).
+      2) Confianza (🟢🟡🔴): solo mide si se encontraron los datos que se pedían.
+         🟢 hay datos y la respuesta no queda pendiente de verificar nada; 🟡 hay datos pero queda
+         algo por confirmar; 🔴 no se encontraron los datos.
+    Devuelve (línea de propiedad, nivel "alta"/"media"/"baja", línea de confianza)."""
+    if nombre_propiedad:
+        linea_propiedad = f"🔵 Reconoció la propiedad: {nombre_propiedad}"
+    elif ambiguas:
+        linea_propiedad = f"⚪ No se reconoció la propiedad (podría ser: {', '.join(ambiguas)})"
+    else:
+        linea_propiedad = "⚪ No se reconoció la propiedad"
+    if not tiene_datos:
+        return linea_propiedad, "baja", "🔴 Confianza: Baja — no encontré los datos, revisá antes de enviar"
+    if incierta:
+        return linea_propiedad, "media", "🟡 Confianza: Media — queda pendiente de confirmar/verificar algo"
+    return linea_propiedad, "alta", "🟢 Confianza: Alta"
+
+
 def _respuesta_expresa_incertidumbre(texto: str) -> bool:
     texto_norm = _normalizar_para_cache(texto)
     return any(p in texto_norm for p in PATRONES_INCERTIDUMBRE)
@@ -993,17 +1013,12 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
     tipo_consulta = clasificacion["tipo"]
     sentimiento = clasificacion["sentimiento"]
 
-    # Confianza + tipo + situacional — TODO en un solo mensaje aparte, para
-    # no llenar el chat de avisos sueltos. La confianza se basa en 2
-    # factores, cada uno sí/no:
-    #   A) ¿se identificaron propiedad Y unidad con certeza?
-    #   B) ¿la respuesta trae la información pedida, sin quedar pendiente
-    #      de confirmar/verificar algo?
-    # Los dos ✓ → verde. Solo uno ✓ → amarillo. Ninguno ✓ → rojo.
+    # Propiedad reconocida + confianza + tipo + situacional — TODO en un solo mensaje aparte, para
+    # no llenar el chat de avisos sueltos. Son dos señales distintas:
+    #   · 🔵/⚪ ¿se reconoció la propiedad?
+    #   · 🟢🟡🔴 confianza: ¿la respuesta trae los datos pedidos, sin quedar pendiente de verificar algo?
     incierta = _respuesta_expresa_incertidumbre(respuesta)
-    factor_propiedad_unidad = bool(property_id_mencionada and unit_id_mencionado)
     factor_tiene_info = bool(contexto) and not incierta
-    aciertos = int(factor_propiedad_unidad) + int(factor_tiene_info)
 
     # Vacío de información: solo se registra si SÍ sabemos de qué
     # propiedad se trata (si no, no es accionable — no sabríamos en qué
@@ -1012,19 +1027,19 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
     if not factor_tiene_info and property_id_mencionada:
         await supabase_client.registrar_vacio_informacion(property_id_mencionada, unit_id_mencionado, texto_usuario)
 
-    if aciertos == 2:
-        nivel_confianza = "alta"
-        linea_confianza = "🟢 Confianza: Alta"
-    elif aciertos == 1:
-        nivel_confianza = "media"
-        motivo = "no se identificó bien la propiedad/unidad" if not factor_propiedad_unidad else "queda pendiente de confirmar/verificar algo"
-        linea_confianza = f"🟡 Confianza: Media — {motivo}"
-    else:
-        nivel_confianza = "baja"
-        linea_confianza = "🔴 Confianza: Baja — revisá antes de enviar"
+    nombre_propiedad = None
+    if property_id_mencionada:
+        try:
+            nombre_propiedad = ((await supabase_client.obtener_property(property_id_mencionada)) or {}).get("name") or property_id_mencionada
+        except Exception as e:
+            logger.warning(f"No se pudo leer el nombre de la propiedad para el aviso: {e}")
+            nombre_propiedad = property_id_mencionada
+    linea_propiedad, nivel_confianza, linea_confianza = _lineas_de_confianza(
+        nombre_propiedad, propiedades_ambiguas, bool(contexto), incierta,
+    )
 
     etiqueta_tipo = ETIQUETAS_TIPO_CONSULTA.get(tipo_consulta, tipo_consulta)
-    mensaje_confianza = f"{linea_confianza} · Tipo: {etiqueta_tipo}"
+    mensaje_confianza = f"{linea_propiedad}\n{linea_confianza} · Tipo: {etiqueta_tipo}"
     # Situacional — no cambia el color de la confianza, se agrega como
     # línea aparte dentro del MISMO mensaje. Un early check-in o un late
     # check-out no son un dato fijo que el bot pueda acertar o no:
@@ -1032,7 +1047,7 @@ async def webhook_telegram(request: Request, x_telegram_bot_api_secret_token: st
     # etc.) que ni el bot ni el contexto pueden saber. Por más segura que
     # se vea la respuesta, siempre conviene que lo mires vos.
     if tipo_consulta in ("requiere_aprobacion", "administrativo"):
-        mensaje_confianza += "\n🔵 Situacional"
+        mensaje_confianza += "\n🟣 Situacional"
 
     # Segunda revisión con código (ver _revisar_reglas_respuesta) — se agrega
     # al mismo mensaje, no como uno aparte.

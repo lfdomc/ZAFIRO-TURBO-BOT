@@ -74,3 +74,16 @@ def test_un_alias_corto_no_se_encuentra_dentro_de_otras_palabras(monkeypatch):
     assert detectar("Casa místico. " + mensaje)[0] == "casa-mistica"  # con error de escritura, ahora sí llega a Mística
     assert detectar("¿Cuál es el código de LPR?")[:2] == ("del-roble", "roble-241")  # el alias real sigue funcionando
     assert detectar("datos de lpr 241")[0] == "del-roble"
+
+
+def test_lineas_de_confianza_separan_propiedad_y_datos():
+    f = main._lineas_de_confianza
+    # propiedad reconocida: 🔵 y el color solo depende de si se encontraron los datos
+    assert f("Casa Mística", None, True, False) == ("🔵 Reconoció la propiedad: Casa Mística", "alta", "🟢 Confianza: Alta")
+    p, nivel, linea = f("Casa Mística", None, True, True)
+    assert p.startswith("🔵") and nivel == "media" and linea.startswith("🟡")
+    p, nivel, linea = f("Casa Mística", None, False, False)
+    assert p.startswith("🔵") and nivel == "baja" and linea.startswith("🔴")
+    # propiedad no reconocida: ⚪, pero si hay datos la confianza sigue siendo verde
+    assert f(None, None, True, False) == ("⚪ No se reconoció la propiedad", "alta", "🟢 Confianza: Alta")
+    assert f(None, ["Casa A", "Casa B"], False, False)[0] == "⚪ No se reconoció la propiedad (podría ser: Casa A, Casa B)"
