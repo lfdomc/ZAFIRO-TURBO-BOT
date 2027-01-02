@@ -123,7 +123,16 @@ async def _detectar_property_y_unidad(texto_usuario: str) -> tuple[str | None, s
                 # si el huésped escribió el nombre pegado sin espacio ("oasis3",
                 # "oasis-3" ya normaliza a "oasis 3" pero "oasis3" sin separador
                 # no), comparando ambos lados sin espacios.
-                if cnorm in texto_norm or cnorm.replace(" ", "") in texto_norm_compacto:
+                # Un código corto (ej. el alias "LPR") solo cuenta como palabra entera: sin esto
+                # aparecía dentro de otras palabras ("el precio" -> "elprecio" contiene "lpr")
+                # y cualquier mensaje con esas letras se asignaba a la casa equivocada.
+                # La versión sin espacios solo se usa con nombres de 5+ letras.
+                compacto = cnorm.replace(" ", "")
+                if len(cnorm) < 5:
+                    coincide = re.search(rf"(?<![a-z0-9]){re.escape(cnorm)}(?![a-z0-9])", texto_norm) is not None
+                else:
+                    coincide = cnorm in texto_norm or (len(compacto) >= 5 and compacto in texto_norm_compacto)
+                if coincide:
                     coincidencias_unidad.add((f["id"], u.get("id")))
                     break
 

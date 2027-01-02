@@ -160,6 +160,12 @@ def test_responder_propiedad(falso_supabase):
     assert run(cercanias.responder("¿hay playa?", "praia")) is None
     assert run(cercanias.responder("¿qué tan lejos queda el check-in?", "praia")) is None
     assert run(cercanias.responder("mercadeo praia playas cerca", "praia")) is None
+    # mensaje con otra petición o pregunta a pie: no se contesta solo con la tarjeta de distancias en carro
+    huesped = "Hola. Nos interesa reservar tu propiedad. ¿Podrías decirme a qué distancia está la playa a pie? ¿Puedes hacernos una mejor oferta en el precio? Esperamos pagar cerca de 3000 €."
+    assert run(cercanias.responder(huesped, "praia")) is None
+    assert run(cercanias.responder("¿El hospital queda a pie?", "praia")) is None            # la fórmula a pie es solo de playas
+    assert run(cercanias.responder("¿Qué tan lejos está la playa? ¿Y el precio por noche?", "praia")) is None
+    assert run(cercanias.responder("¿Qué tan lejos está la playa?", "praia")) is not None  # la pregunta simple sigue con respuesta directa
     falso_supabase["props"]["otra"] = {"name": "Otra"}
     assert run(cercanias.responder("aeropuerto cerca", "otra")) is None
 
@@ -211,3 +217,38 @@ def test_guardar_catalogo_con_rutas_y_conserva_las_previas(falso_supabase, monke
     n = len(guardados)
     g3, err3 = run(cercanias.guardar_catalogo({**cat, "rutas": {"praia": {"nope": {"min": 5, "km": 1}}}}))
     assert err3 and g3 == {} and len(guardados) == n
+
+
+def test_minutos_a_pie():
+    f = cercanias.minutos_a_pie
+    assert f(0.2) == 5 and f(0.7) == 10 and f(1.0) == 15 and f(1.2) == 15 and f(2.5) == 30
+    assert f(2.6) is None and f(7.5) is None and f(None) is None and f("x") is None and f(-1) is None
+
+
+def test_playa_a_pie_en_respuesta_y_fragmentos(falso_supabase):
+    # playa cercana (1,2 km) y playa lejana (7,5 km)
+    bloque = {"fecha": "2027-01-02", "metodo": "google_maps", "pin": PIN, "categorias": [
+        {"id": "playa", "etiqueta": "Playas", "items": [
+            {"id": "p1", "nombre": "Playa Cerca", "tipo": "", "min": 4, "km": 1.2, "maps": ""},
+            {"id": "p2", "nombre": "Playa Lejos", "tipo": "", "min": 15, "km": 7.5, "maps": ""},
+        ]},
+        {"id": "restaurante", "etiqueta": "Restaurantes populares", "items": [
+            {"id": "r1", "nombre": "Rest", "tipo": "", "min": 2, "km": 0.7, "maps": ""},
+        ]},
+    ]}
+    falso_supabase["props"]["praia"] = {"name": "Casa Praia", "cercanias": bloque}
+    r = run(cercanias.responder("¿A qué distancia está la playa a pie?", "praia"))
+    assert "Playa Cerca — 4 min en carro (1,2 km por carretera), unos 15 min a pie (aprox.)" in r
+    assert "Playa Lejos — 15 min en carro (7,5 km por carretera), muy lejos para ir a pie" in r
+    assert "Rest" not in r and "estimado a 5 km/h" in r
+    # sin pedir a pie, solo se agrega lo caminable
+    normal = run(cercanias.responder("¿Qué tan lejos está la playa?", "praia"))
+    assert "unos 15 min a pie" in normal and "muy lejos para ir a pie" not in normal
+    # mensaje con precio: sigue al flujo normal (Gemini), que tiene los datos en los fragmentos
+    assert run(cercanias.responder("¿A cuánto está la playa a pie? ¿Me hacen una oferta en el precio?", "praia")) is None
+    chunks = cercanias.textos_chunks_propiedad("Casa Praia", bloque)
+    assert "unos 15 min a pie (aprox.)" in chunks[0] and "estimado a 5 km/h" in chunks[0]
+    assert "a pie" not in chunks[1]  # restaurantes: sin cálculo a pie
+    # bloque del fixture (ninguna playa a menos de 2,5 km)
+    lejos = cercanias.textos_chunks_propiedad("Casa X", cercanias.calcular_bloque(PIN, LUGARES, "2027-01-02", RUTAS))
+    assert any("Ninguna playa está a distancia caminable" in t for t in lejos)

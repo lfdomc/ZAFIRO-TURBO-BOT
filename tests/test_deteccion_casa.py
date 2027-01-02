@@ -57,3 +57,20 @@ def test_error_de_escritura_con_una_letra_de_menos(monkeypatch):
     assert detectar("Cómo pagar un Parqueo adicional en urbn")[0] == "urban-escalante"
     assert detectar("precio del parqueo para pagar")[0] is None  # palabras comunes no se confunden con una casa
     assert detectar("Qué velocidad de internet tiene Praia?")[0] == "praia"
+
+
+def test_un_alias_corto_no_se_encuentra_dentro_de_otras_palabras(monkeypatch):
+    """Caso real: el alias "LPR" de Palma Real aparecía en "el precio" (sin espacios: "elprecio")."""
+    async def listar():
+        return [
+            {"id": "del-roble", "nombre": "Lagos de Palma Real - Hacienda Pinilla 241",
+             "datos": {"units": [{"id": "roble-241", "name": "Lagos de Palma Real 241", "alias": ["LPR"]}]}},
+            {"id": "casa-mistica", "nombre": "Casa Mística", "datos": {"units": [{"id": "barca5", "name": "Casa Mística"}]}},
+        ]
+
+    monkeypatch.setattr(supabase_client, "listar_propiedades_con_datos", listar)
+    mensaje = "Hola. ¿Puedes hacernos una mejor oferta en el precio, por favor? Cuidaríamos muy bien de la casa."
+    assert detectar(mensaje)[0] is None
+    assert detectar("Casa místico. " + mensaje)[0] == "casa-mistica"  # con error de escritura, ahora sí llega a Mística
+    assert detectar("¿Cuál es el código de LPR?")[:2] == ("del-roble", "roble-241")  # el alias real sigue funcionando
+    assert detectar("datos de lpr 241")[0] == "del-roble"

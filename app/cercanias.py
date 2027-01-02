@@ -52,6 +52,12 @@ ZONAS = {
     "sanjose": "San José",
 }
 
+# A pie (solo playas): estimado sobre la distancia por carretera a paso de 5 km/h, redondeado a 5 min.
+# Pasado MAX_KM_A_PIE (unos 30 min caminando) se dice que no es caminable. Es una estimación: el camino real
+# (senderos, cuestas, sin acera) puede ser distinto.
+VELOCIDAD_A_PIE_KMH = 5.0
+MAX_KM_A_PIE = 2.5
+
 # Costa Rica continental: rechaza coordenadas con los signos o el orden mal.
 LAT_MIN, LAT_MAX = 8.0, 11.3
 LON_MIN, LON_MAX = -86.0, -82.5
@@ -215,8 +221,28 @@ def _dur(minutos) -> str:
     return f"{h} h" if r == 0 else f"{h} h {r} min"
 
 
-def _item(i: dict) -> str:
-    return f"{_dur(i['min'])} en carro ({_km(i['km'])} por carretera)"
+def minutos_a_pie(km) -> int | None:
+    """Minutos caminando (aprox.) para una distancia por carretera, o None si es demasiado lejos para ir a pie."""
+    try:
+        km = float(km)
+    except (TypeError, ValueError):
+        return None
+    if km < 0 or km > MAX_KM_A_PIE:
+        return None
+    return max(5, int(math.ceil(km / VELOCIDAD_A_PIE_KMH * 60 / 5) * 5))
+
+
+def _item(i: dict, playa: bool = False, a_pie: bool = False) -> str:
+    """Texto de un lugar. En playas agrega los minutos a pie si es caminable; con a_pie=True
+    dice también cuando no lo es."""
+    txt = f"{_dur(i['min'])} en carro ({_km(i['km'])} por carretera)"
+    if playa:
+        m = minutos_a_pie(i["km"])
+        if m is not None:
+            txt += f", unos {_dur(m)} a pie (aprox.)"
+        elif a_pie:
+            txt += ", muy lejos para ir a pie"
+    return txt
 
 
 def textos_chunks_propiedad(nombre: str, bloque: dict | None) -> list[str]:
@@ -225,11 +251,18 @@ def textos_chunks_propiedad(nombre: str, bloque: dict | None) -> list[str]:
         items = cat.get("items") or []
         if not items:
             continue
-        lista = "; ".join(f"{i['nombre']} a {_item(i)}" for i in items)
-        textos.append(
+        playa = cat.get("id") == "playa"
+        lista = "; ".join(f"{i['nombre']} a {_item(i, playa)}" for i in items)
+        texto = (
             f"{nombre} — Cercanías, {cat.get('etiqueta', '').lower()} (tiempo en carro y distancia por "
             f"carretera desde la propiedad, según Google Maps, con tráfico típico): {lista}"
         )
+        if playa:
+            if any(minutos_a_pie(i["km"]) is not None for i in items):
+                texto += ". Los minutos a pie son un estimado a 5 km/h sobre la distancia por carretera."
+            else:
+                texto += f". Ninguna playa está a distancia caminable (todas a más de {_km(MAX_KM_A_PIE)} por carretera): se llega en carro."
+        textos.append(texto)
     return textos
 
 
@@ -393,6 +426,19 @@ _PAL_ZONA = {
 }
 
 
+# Si el mensaje trae además otra petición (precio, rebaja, reserva...) o más de una pregunta, la tarjeta de distancias
+# no alcanza: se deja pasar al flujo normal para que se conteste todo el mensaje.
+_OTRO_TEMA = re.compile(
+    r"\b(precio|precios|oferta|ofertas|descuento|descuentos|rebaja|rebajas|tarifa|tarifas|costo|costos|cotizacion|pagar|total|euro|euros|dolar|dolares|reservar|reserva|disponibilidad|disponible)\b"
+)
+_A_PIE = re.compile(r"\b(a pie|caminando|caminar|andando|caminata)\b")
+
+
+def _pide_algo_mas(texto: str) -> bool:
+    n = _norm(texto)
+    return bool(_OTRO_TEMA.search(n) or re.search(r"[$€£]", texto or "") or (texto or "").count("?") > 1)
+
+
 def interpretar(texto: str) -> dict:
     """Qué pide el mensaje: categorías de lugares, si trae palabra de
     distancia, si pide un resumen general y a qué zona se refiere."""
@@ -406,6 +452,7 @@ def interpretar(texto: str) -> dict:
         "mercadeo": "mercadeo" in n.split(),
         "categorias": cats,
         "distancia": bool(_PAL_DISTANCIA.search(n)),
+        "a_pie": bool(_A_PIE.search(n)),
         "resumen": bool(_FRASE_RESUMEN.search(n)),
         "zona": zonas[0] if len(zonas) == 1 else None,
     }
@@ -414,7 +461,7 @@ def interpretar(texto: str) -> dict:
 _AVISO = "Tiempo en carro y distancia por carretera según Google Maps, con tráfico típico; pueden variar con el tráfico y el clima."
 
 
-def formatear_propiedad(nombre: str, bloque: dict, categorias: list[str] | None, resumen: bool = False) -> str | None:
+def formatear_propiedad(nombre: str, bloque: dict, categorias: list[str] | None, resumen: bool = False, a_pie: bool = False) -> str | None:
     cats = [c for c in (bloque.get("categorias") or []) if not categorias or c.get("id") in categorias]
     if not cats:
         return None
@@ -425,10 +472,13 @@ def formatear_propiedad(nombre: str, bloque: dict, categorias: list[str] | None,
             items = items[:2]
         if not items:
             continue
+        playa = c.get("id") == "playa"
         lineas.append(f"{EMOJIS.get(c.get('id'), '•')} {c.get('etiqueta', '')}")
-        lineas += [f"• {i['nombre']} — {_item(i)}" for i in items]
+        lineas += [f"• {i['nombre']} — {_item(i, playa, a_pie)}" for i in items]
         lineas.append("")
     lineas.append(f"ℹ️ {_AVISO}")
+    if any(c.get("id") == "playa" for c in cats):
+        lineas.append(f"🚶 Los minutos a pie son un estimado a {VELOCIDAD_A_PIE_KMH:g} km/h sobre la distancia por carretera (solo se calculan hasta {_km(MAX_KM_A_PIE)}); el camino real puede variar.")
     return "\n".join(lineas)
 
 
@@ -453,17 +503,19 @@ async def responder(texto: str, property_id: str | None, propiedades_ambiguas: l
     """Devuelve la respuesta directa, o None para que siga el flujo normal
     (búsqueda semántica + Gemini). Ante cualquier duda devuelve None."""
     q = interpretar(texto)
-    if q["mercadeo"]:
+    if q["mercadeo"] or _pide_algo_mas(texto):
         return None
+    if q["a_pie"] and q["categorias"] != ["playa"]:
+        return None  # la fórmula a pie solo existe para playas; lo demás sigue al flujo normal
     if property_id:
-        pide = (q["categorias"] and q["distancia"]) or q["resumen"]
+        pide = (q["categorias"] and (q["distancia"] or q["a_pie"])) or q["resumen"]
         if not pide:
             return None
         datos = await supabase_client.obtener_property(property_id)
         bloque = (datos or {}).get("cercanias")
         if not isinstance(bloque, dict):
             return None
-        return formatear_propiedad((datos or {}).get("name") or property_id, bloque, q["categorias"], q["resumen"])
+        return formatear_propiedad((datos or {}).get("name") or property_id, bloque, q["categorias"], q["resumen"], q["a_pie"])
     if propiedades_ambiguas or not (q["categorias"] and q["zona"]):
         return None
     lugares, _ = validar_catalogo(await obtener_catalogo_guardado())
