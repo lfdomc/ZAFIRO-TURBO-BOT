@@ -599,3 +599,33 @@ def test_parsear_huesped_con_pais_despues_del_punto_medio():
 def test_diagnostico_no_incluye_contenido():
     d = rc.diagnostico_formato(_correo_html("<p>Hola Lucía Ejemplo, correo ejemplo@example.com</p>"))
     assert "Lucía" not in d and "example" not in d and "flecha=False" in d and "partes=html" in d
+
+
+def test_parsear_mensaje_secciones_nombre_en_otro_nodo_que_llenó_el_registro():
+    # «<b>Nombre</b> llenó el registro» parte la línea: la casa no debe arrastrar ese texto (si no, queda sin property_id)
+    html = HTML_SECCIONES.replace("<h1>Lucía Ejemplo llenó el registro</h1>", "<h1><b>Lucía Ejemplo</b> llenó el registro</h1>")
+    r = rc.parsear_mensaje(_correo_html(html))
+    assert r["casa"] == "Casa Levita"
+    assert (r["property_id"], r["unit_id"]) == ("nosara-estates", "levita")
+    assert r["clave"] == "nosara-estates|levita|2027-01-02|2027-01-05"
+
+
+def test_parsear_mensaje_secciones_sin_llenó_el_registro_usa_el_ultimo_titulo_con_registro():
+    texto = "Registro de huésped\nLucía\nllenó el registro\nCasa Levita · sáb 2 ene → mar 5 ene · 2 adultos\nHUÉSPEDES\n1\nLucía Ejemplo\nPasaporte X1 · Brasil\nCONTACTO\nCorreo\nejemplo@example.com\nCONTRATO\n✓ Aceptado por Lucía Ejemplo"
+    m = EmailMessage()
+    m["Subject"] = "Registro"
+    m["Date"] = format_datetime(datetime(2027, 1, 2, 12, 9, tzinfo=timezone.utc))
+    m.set_content(texto)
+    assert rc.parsear_mensaje(m.as_bytes())["casa"] == "Casa Levita"
+
+
+def test_listar_completa_property_de_registro_guardado_con_casa_con_texto_de_mas(monkeypatch):
+    fila = {"clave": "x", "property_id": "", "unit_id": "", "casa": "Lucía Ejemplo llenó el registro Casa Levita",
+            "entrada": "2027-01-02", "salida": "2027-01-05", "recibido_en": "2027-01-02T12:00:00+00:00", "datos": {}}
+
+    async def listar(a, b):
+        return [fila]
+    monkeypatch.setattr(supabase_client, "listar_registros_huespedes", listar)
+    monkeypatch.setattr(rc.ical_calendarios, "_verificar_lectura", lambda k: None)
+    out = asyncio.run(rc.listar_registros(desde="2027-01-01", dias=14, x_admin_key="x"))["registros"]
+    assert len(out) == 1 and (out[0]["property_id"], out[0]["unit_id"], out[0]["casa"]) == ("nosara-estates", "levita", "Casa Levita")

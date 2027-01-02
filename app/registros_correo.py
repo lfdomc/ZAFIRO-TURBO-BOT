@@ -92,6 +92,7 @@ _RE_SOLA = re.compile(rf"^({_ETQ})$", re.I)
 _RE_EN_LINEA = re.compile(rf"^({_ETQ})(?:\t+|\s*:\s+|\s{{2,}})(.+)$", re.I)
 _RE_PIE = re.compile(r"^(Los documentos se borran|Este correo)", re.I)
 _RE_QUIEN = re.compile(r"^(.+?)\s+(?:llen[oó]|corrigi[oó]) el registro\s*$", re.I | re.M)
+_RE_QUIEN_SOLO = re.compile(r"^(?:llen[oó]|corrigi[oó]) el registro\s*$", re.I)  # el nombre viene en otro nodo (<b>Nombre</b> llenó el registro)
 _RE_CORREGIDO = re.compile(r"registro\s+corregido|corrigi[oó]\s+el\s+registro", re.I)
 
 
@@ -200,6 +201,18 @@ def _equivalencia(casa: str) -> tuple[str, str] | None:
     return None
 
 
+def _equivalencia_por_final(casa: str) -> tuple[str, str] | None:
+    """Para filas ya guardadas con el nombre de la casa precedido de texto de más («Ana llenó el registro Casa Levita»):
+    la equivalencia cuyo nombre es el final más largo del texto."""
+    buscada = _sin_tildes(casa).strip().lower()
+    mejor = None
+    for nombre, destino in ical_calendarios.EQUIVALENCIAS_ZAFIRO.items():
+        n = _sin_tildes(nombre).strip().lower()
+        if buscada.endswith(n) and (mejor is None or len(n) > mejor[0]):
+            mejor = (len(n), nombre, destino)
+    return (mejor[1], mejor[2]) if mejor else None
+
+
 def _candidatos_de_texto(msg) -> list[str]:
     """Versiones del texto del correo, de la más a la menos fiable: text/plain, el HTML con un texto por línea
     y el HTML con una línea por bloque (los textos en negrita dentro de una frase no parten la línea)."""
@@ -246,7 +259,10 @@ def _pares_formato_secciones(texto: str) -> dict[str, str]:
     pos = {n: next((i for i, ln in enumerate(lineas) if _es_titulo(ln, n)), None) for n in ("huespedes", "contacto", "contrato")}
     if pos["huespedes"] is None:
         return {}
-    quien = next((i for i, ln in enumerate(lineas[: pos["huespedes"]]) if _RE_QUIEN.match(ln)), -1)
+    previas = lineas[: pos["huespedes"]]
+    quien = max((i for i, ln in enumerate(previas) if _RE_QUIEN.match(ln) or _RE_QUIEN_SOLO.match(ln)), default=-1)
+    if quien == -1:  # sin «llenó el registro»: el encabezado empieza después de la última línea que nombra el registro
+        quien = max((i for i, ln in enumerate(previas) if "registro" in ln.lower()), default=-1)
     encabezado = " ".join(lineas[quien + 1: pos["huespedes"]])
     m = re.search(r"→|->", encabezado)
     if not m:
@@ -851,6 +867,10 @@ async def listar_registros(
     ultimos: dict[tuple, dict] = {}
     otros = []
     for f in filas:
+        if not f.get("property_id"):
+            rescate = _equivalencia_por_final(f.get("casa") or "")
+            if rescate:  # registro guardado antes de corregir el lector: se completa al mostrarlo
+                f = {**f, "casa": rescate[0], "property_id": rescate[1][0], "unit_id": rescate[1][1]}
         if not f.get("property_id"):
             otros.append(f)
             continue
